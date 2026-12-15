@@ -1,6 +1,7 @@
 //! Lee los logs JSONL de Claude Code (`~/.claude/projects/*/*.jsonl`) y
 //! resume tokens, herramientas y costo estimado por sesión.
 
+pub mod budget;
 pub mod export;
 pub mod pricing;
 
@@ -282,6 +283,30 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Suma `delta` días (puede ser negativo) a una fecha `YYYY-MM-DD`.
+pub fn shift_date(date: &str, delta: i64) -> Option<String> {
+    let b = date.as_bytes();
+    if date.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let (y, m, d) = (
+        date[..4].parse().ok()?,
+        date[5..7].parse().ok()?,
+        date[8..].parse().ok()?,
+    );
+    let (y, m, d) = civil_from_days(days_from_civil(y, m, d) + delta);
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+
 /// Fecha UTC `YYYY-MM-DD` de hace `n` días.
 pub fn days_ago(n: u32) -> String {
     let secs = std::time::SystemTime::now()
@@ -391,6 +416,11 @@ basura que no es json
     fn dates_daily_and_filter() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(19_000), (2022, 1, 8));
+        assert_eq!(shift_date("2026-12-10", -6).as_deref(), Some("2026-12-04"));
+        assert_eq!(shift_date("2026-03-01", -1).as_deref(), Some("2026-02-28"));
+        assert_eq!(shift_date("2024-03-01", -1).as_deref(), Some("2024-02-29"));
+        assert_eq!(shift_date("2026-12-31", 1).as_deref(), Some("2027-01-01"));
+        assert_eq!(shift_date("basura", 1), None);
         assert_eq!(parse_since("2026-12-01").as_deref(), Some("2026-12-01"));
         assert!(parse_since("7d").is_some() && parse_since("hola").is_none());
         let a = parse_session("a", "alfa", LOG);

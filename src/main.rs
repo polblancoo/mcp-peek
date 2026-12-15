@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use mcp_peek::budget::{self, Level, Period, Status as Budget};
 use mcp_peek::export::Format;
 use mcp_peek::{
     Group, PriceTable, Session, Summary, daily, days_ago, default_root, filter, human, parse_since,
@@ -46,6 +47,18 @@ struct Args {
     /// No usar la red (usa la caché de precios o los built-in)
     #[arg(long)]
     offline: bool,
+    /// Presupuesto en USD (o variable MCP_PEEK_BUDGET): muestra una barra y alerta al 80% y al 100%
+    #[arg(long, env = "MCP_PEEK_BUDGET")]
+    budget: Option<f64>,
+    /// Período del presupuesto: day, week (7 días) o month (por defecto)
+    #[arg(long, env = "MCP_PEEK_BUDGET_PERIOD", default_value = "month")]
+    budget_period: String,
+    /// Sin TUI: imprime el estado del presupuesto y sale con 0 (ok), 1 (cerca) o 2 (excedido)
+    #[arg(long, requires = "budget")]
+    check_budget: bool,
+    /// Con --check-budget: además manda una notificación de escritorio si hay alerta
+    #[arg(long, requires = "check_budget")]
+    notify: bool,
     /// Filas por sección en --summary
     #[arg(long, default_value_t = 10)]
     top: usize,
@@ -86,6 +99,7 @@ const TABS: [(&str, Tab); 4] = [
 
 struct App {
     note: String,
+    budget: Option<Budget>,
     all: Vec<Session>,
     view: Vec<Session>,
     sum: Summary,
@@ -100,9 +114,10 @@ struct App {
 }
 
 impl App {
-    fn new(all: Vec<Session>, note: String) -> App {
+    fn new(all: Vec<Session>, note: String, budget: Option<Budget>) -> App {
         let mut a = App {
             note,
+            budget,
             all,
             view: vec![],
             sum: Summary::default(),
@@ -390,9 +405,10 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
 }
 
 fn draw(f: &mut Frame, app: &mut App) {
-    let [tabs_a, cards_a, mid, bottom, help] = Layout::vertical([
+    let [tabs_a, cards_a, budget_a, mid, bottom, help] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(3),
+        Constraint::Length(u16::from(app.budget.is_some())),
         Constraint::Min(6),
         Constraint::Length(9),
         Constraint::Length(1),
@@ -455,6 +471,30 @@ fn draw(f: &mut Frame, app: &mut App) {
         ),
         cards[3],
     );
+
+    // presupuesto
+    if let Some(b) = &app.budget {
+        let color = match b.level {
+            Level::Ok => GREEN,
+            Level::Warn => YELLOW,
+            Level::Over => RED,
+        };
+        let ratio = b.ratio();
+        let width = 30;
+        let filled = ((ratio.min(1.0)) * width as f64).round() as usize;
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" ", Style::new()),
+                Span::styled("█".repeat(filled), Style::new().fg(color)),
+                Span::styled("░".repeat(width - filled), Style::new().fg(DIM)),
+                Span::styled(
+                    format!("  {}", b.describe()),
+                    Style::new().fg(color).add_modifier(Modifier::BOLD),
+                ),
+            ])),
+            budget_a,
+        );
+    }
 
     // tabla principal
     let (table, _) = main_table(app);
@@ -573,10 +613,13 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> Result<()> {
     Ok(())
 }
 
-fn print_summary(sessions: &[Session], note: &str, top: usize) {
+fn print_summary(sessions: &[Session], note: &str, top: usize, budget: Option<&Budget>) {
     let sum = mcp_peek::summarize(sessions);
     let u = &sum.usage;
     println!("RESUMEN  ({note})");
+    if let Some(b) = budget {
+        println!("{}", b.describe());
+    }
     println!(
         "{} sesiones · {} mensajes · {} tokens · costo estimado ${:.2}",
         sum.sessions,
@@ -659,6 +702,24 @@ fn print_prices(t: &PriceTable) {
     }
 }
 
+/// Notificación de escritorio, si el sistema tiene con qué (notify-send / osascript).
+fn notify(title: &str, body: &str) {
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("notify-send")
+        .arg(title)
+        .arg(body)
+        .status();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(format!(
+            "display notification {body:?} with title {title:?}"
+        ))
+        .status();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (title, body);
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let root = args
@@ -685,12 +746,32 @@ fn main() -> Result<()> {
     };
     let sessions =
         scan_with(&root, &prices).with_context(|| format!("leyendo {}", root.display()))?;
+    // el presupuesto mira todo el gasto, sin los filtros --since/--project
+    let bstatus = match args.budget {
+        Some(limit) => {
+            if limit <= 0.0 {
+                bail!("--budget tiene que ser mayor que 0");
+            }
+            let period = Period::from_name(&args.budget_period)
+                .context("--budget-period espera day, week o month")?;
+            Some(budget::status(&sessions, limit, period, &days_ago(0)))
+        }
+        None => None,
+    };
     let sessions = filter(sessions, since.as_deref(), args.project.as_deref());
     let note = match (&prices.source, prices.age_secs()) {
         (Source::Cached(_), Some(a)) => format!("precios de hace {} d", a / 86400),
         _ => "precios built-in".to_string(),
     };
 
+    if args.check_budget {
+        let b = bstatus.as_ref().expect("clap exige --budget");
+        println!("{}", b.describe());
+        if args.notify && b.level != Level::Ok {
+            notify("mcp-peek", &b.describe());
+        }
+        std::process::exit(b.exit_code());
+    }
     if let Some(name) = &args.export {
         let fmt = Format::from_name(name)
             .with_context(|| format!("formato '{name}' no soportado: usá csv, json o md"))?;
@@ -705,7 +786,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if args.summary {
-        print_summary(&sessions, &note, args.top);
+        print_summary(&sessions, &note, args.top, bstatus.as_ref());
         return Ok(());
     }
     if sessions.is_empty() {
@@ -714,7 +795,7 @@ fn main() -> Result<()> {
             root.display()
         );
     }
-    let app = App::new(sessions, note);
+    let app = App::new(sessions, note, bstatus);
     let mut term = ratatui::init();
     let res = run(&mut term, app);
     ratatui::restore();
@@ -762,7 +843,7 @@ mod ui_tests {
 
     #[test]
     fn renders_all_tabs_and_filter() {
-        let mut app = App::new(sample(), "precios de prueba".into());
+        let mut app = App::new(sample(), "precios de prueba".into(), None);
         let s = render(&mut app);
         println!("{s}");
         for needle in [
@@ -791,5 +872,17 @@ mod ui_tests {
         app.apply();
         assert_eq!(app.view.len(), 2);
         assert!(!render(&mut app).contains("mcp-peek  "));
+    }
+
+    #[test]
+    fn renders_budget_bar_with_alert() {
+        let b = budget::status(&sample(), 5.0, Period::Month, "2026-12-15");
+        assert_eq!(b.level, Level::Over);
+        let mut app = App::new(sample(), "x".into(), Some(b));
+        let s = render(&mut app);
+        println!("{s}");
+        assert!(
+            s.contains("presupuesto mes") && s.contains("EXCEDIDO") && s.contains("proyección")
+        );
     }
 }

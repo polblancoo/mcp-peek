@@ -31,6 +31,29 @@ mcp-peek --dir RUTA            # otra carpeta de logs
 
 Los filtros se combinan con todo lo demás (TUI, `--summary` y `--export`).
 
+### Presupuesto y alertas
+
+```sh
+mcp-peek --budget 60                      # barra de presupuesto en el TUI y en --summary
+mcp-peek --budget 60 --budget-period week # day, week (últimos 7 días) o month (por defecto)
+mcp-peek --budget 60 --check-budget       # sin TUI: imprime el estado y sale con 0 / 1 / 2
+mcp-peek --budget 60 --check-budget --notify   # además, notificación de escritorio
+export MCP_PEEK_BUDGET=60                 # para no repetir --budget
+```
+
+La barra se pone amarilla al 80% y roja al 100%. En el período `month` también
+muestra una **proyección a fin de mes** según el ritmo actual. Códigos de
+salida de `--check-budget`: `0` bien, `1` cerca del límite, `2` excedido; sirve
+para scripts y cron:
+
+```sh
+# cada hora, avisa si pasaste el 80% del presupuesto mensual
+0 * * * * MCP_PEEK_BUDGET=60 mcp-peek --offline --check-budget --notify
+```
+
+El gasto cuenta las sesiones por su **fecha de fin (UTC)**, sin los filtros
+`--since`/`--project`. `--notify` usa `notify-send` en Linux y `osascript` en macOS.
+
 ### Exportar
 
 ```sh
@@ -66,7 +89,7 @@ for s in sesiones {
 `scan` usa precios built-in y no toca la red; para los precios actualizados
 usá `scan_with(&root, &PriceTable::load(false))`. `summarize(&sesiones)` arma
 los totales por proyecto, modelo y herramienta, `daily` el costo por día,
-`filter` aplica `--since`/`--project`, y `export::Format` renderiza CSV, JSON o
+`filter` aplica `--since`/`--project`, `budget::status` calcula el presupuesto, y `export::Format` renderiza CSV, JSON o
 Markdown.
 
 ## Precios (se actualizan solos)
