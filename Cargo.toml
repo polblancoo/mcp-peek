@@ -1,6 +1,6 @@
 [package]
 name = "mcp-peek"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "TUI y librería para ver cuántos tokens, herramientas y costo estimado gastan tus sesiones de Claude Code"
 license = "MIT"

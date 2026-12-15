@@ -1,12 +1,17 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use mcp_peek::{PriceTable, Session, default_root, human, pricing::Source, scan_with};
+use mcp_peek::export::Format;
+use mcp_peek::{
+    Group, PriceTable, Session, Summary, daily, days_ago, default_root, filter, human, parse_since,
+    pricing::Source, scan_with, summarize,
+};
 use ratatui::{
     DefaultTerminal, Frame,
-    layout::{Constraint, Layout},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
-    widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Table, TableState},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Cell, Paragraph, Row, Sparkline, Table, TableState, Tabs},
 };
 use std::path::PathBuf;
 
@@ -20,6 +25,18 @@ struct Args {
     /// Imprimir un resumen en texto y salir (sin TUI)
     #[arg(long)]
     summary: bool,
+    /// Exportar sin TUI: csv, json o md (a stdout, o a un archivo con -o)
+    #[arg(long, value_name = "FORMATO")]
+    export: Option<String>,
+    /// Archivo de salida para --export
+    #[arg(short, long, requires = "export")]
+    output: Option<PathBuf>,
+    /// Solo sesiones desde hace N días (7d) o desde una fecha (2026-12-01)
+    #[arg(long)]
+    since: Option<String>,
+    /// Solo proyectos cuyo nombre contenga este texto
+    #[arg(long)]
+    project: Option<String>,
     /// Mostrar en la terminal los precios en uso (USD por millón de tokens) y salir
     #[arg(long)]
     prices: bool,
@@ -29,43 +46,130 @@ struct Args {
     /// No usar la red (usa la caché de precios o los built-in)
     #[arg(long)]
     offline: bool,
-    /// Cantidad de sesiones en el resumen
+    /// Filas por sección en --summary
     #[arg(long, default_value_t = 10)]
     top: usize,
 }
 
-#[derive(Clone, Copy)]
+// Paleta Tokyo Night
+const BLUE: Color = Color::Rgb(122, 162, 247);
+const CYAN: Color = Color::Rgb(125, 207, 255);
+const PURPLE: Color = Color::Rgb(187, 154, 247);
+const GREEN: Color = Color::Rgb(158, 206, 106);
+const YELLOW: Color = Color::Rgb(224, 175, 104);
+const RED: Color = Color::Rgb(247, 118, 142);
+const DIM: Color = Color::Rgb(86, 95, 137);
+const FG: Color = Color::Rgb(192, 202, 245);
+const SEL: Color = Color::Rgb(41, 46, 66);
+
+#[derive(Clone, Copy, PartialEq)]
 enum SortBy {
     Date,
     Cost,
     Tokens,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Sessions,
+    Projects,
+    Models,
+    Tools,
+}
+
+const TABS: [(&str, Tab); 4] = [
+    ("Sesiones", Tab::Sessions),
+    ("Proyectos", Tab::Projects),
+    ("Modelos", Tab::Models),
+    ("Herramientas", Tab::Tools),
+];
+
 struct App {
     note: String,
-    sessions: Vec<Session>,
+    all: Vec<Session>,
+    view: Vec<Session>,
+    sum: Summary,
+    daily: Vec<Group>,
     state: TableState,
     sort: SortBy,
+    tab: Tab,
+    filter: String,
+    typing: bool,
+    msg: String,
     quit: bool,
 }
 
 impl App {
-    fn resort(&mut self) {
+    fn new(all: Vec<Session>, note: String) -> App {
+        let mut a = App {
+            note,
+            all,
+            view: vec![],
+            sum: Summary::default(),
+            daily: vec![],
+            state: TableState::default(),
+            sort: SortBy::Date,
+            tab: Tab::Sessions,
+            filter: String::new(),
+            typing: false,
+            msg: String::new(),
+            quit: false,
+        };
+        a.apply();
+        a
+    }
+
+    /// Recalcula la vista (filtro + orden) y los agregados.
+    fn apply(&mut self) {
+        let f = self.filter.to_lowercase();
+        self.view = self
+            .all
+            .iter()
+            .filter(|s| f.is_empty() || s.project.to_lowercase().contains(&f))
+            .cloned()
+            .collect();
         match self.sort {
-            SortBy::Date => self.sessions.sort_by(|a, b| b.ended.cmp(&a.ended)),
-            SortBy::Cost => self.sessions.sort_by(|a, b| b.cost.total_cmp(&a.cost)),
+            SortBy::Date => self.view.sort_by(|a, b| b.ended.cmp(&a.ended)),
+            SortBy::Cost => self.view.sort_by(|a, b| b.cost.total_cmp(&a.cost)),
             SortBy::Tokens => self
-                .sessions
+                .view
                 .sort_by_key(|s| std::cmp::Reverse(s.usage.total())),
         }
+        self.sum = summarize(&self.view);
+        self.daily = daily(&self.view);
+        let n = self.rows_len();
+        let i = self.state.selected().unwrap_or(0).min(n.saturating_sub(1));
+        self.state.select((n > 0).then_some(i));
     }
-    fn mv(&mut self, d: isize) {
-        if self.sessions.is_empty() {
-            return;
+
+    fn rows_len(&self) -> usize {
+        match self.tab {
+            Tab::Sessions => self.view.len(),
+            Tab::Projects => self.sum.by_project.len(),
+            Tab::Models => self.sum.by_model.len(),
+            Tab::Tools => self.sum.tools.len(),
         }
-        let i = self.state.selected().unwrap_or(0) as isize + d;
-        self.state
-            .select(Some(i.clamp(0, self.sessions.len() as isize - 1) as usize));
+    }
+
+    fn mv(&mut self, d: isize) {
+        let n = self.rows_len();
+        if n > 0 {
+            let i = self.state.selected().unwrap_or(0) as isize + d;
+            self.state.select(Some(i.clamp(0, n as isize - 1) as usize));
+        }
+    }
+
+    fn set_tab(&mut self, t: Tab) {
+        self.tab = t;
+        self.state.select((self.rows_len() > 0).then_some(0));
+    }
+
+    fn export(&mut self, f: Format) {
+        let name = format!("mcp-peek-{}.{}", days_ago(0), f.ext());
+        self.msg = match std::fs::write(&name, f.render(&self.view)) {
+            Ok(()) => format!("✔ exportado {} ({} sesiones)", name, self.view.len()),
+            Err(e) => format!("✘ no pude escribir {name}: {e}"),
+        };
     }
 }
 
@@ -73,108 +177,397 @@ fn short_date(s: &str) -> String {
     s.get(..16).unwrap_or(s).replace('T', " ")
 }
 
+fn cost_color(c: f64) -> Color {
+    if c < 1.0 {
+        GREEN
+    } else if c < 10.0 {
+        YELLOW
+    } else {
+        RED
+    }
+}
+
+fn bar(v: f64, max: f64, width: usize) -> String {
+    let n = if max > 0.0 {
+        ((v / max) * width as f64).round() as usize
+    } else {
+        0
+    };
+    let n = n.min(width);
+    format!("{}{}", "█".repeat(n), "░".repeat(width - n))
+}
+
+fn card(title: &str, value: String, color: Color) -> Paragraph<'static> {
+    Paragraph::new(Line::from(Span::styled(
+        value,
+        Style::new().fg(color).add_modifier(Modifier::BOLD),
+    )))
+    .centered()
+    .block(
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(DIM))
+            .title(Span::styled(format!(" {title} "), Style::new().fg(BLUE))),
+    )
+}
+
+fn header_style() -> Style {
+    Style::new().fg(CYAN).add_modifier(Modifier::BOLD)
+}
+
+fn main_table(app: &App) -> (Table<'static>, String) {
+    let max_cost = |it: &mut dyn Iterator<Item = f64>| it.fold(0.0_f64, f64::max);
+    let cost_cell = |c: f64| {
+        Cell::from(format!("{:>9}", format!("${c:.2}"))).style(Style::new().fg(cost_color(c)))
+    };
+    let (rows, widths, head, title): (Vec<Row>, Vec<Constraint>, Vec<&str>, String) = match app.tab
+    {
+        Tab::Sessions => {
+            let mx = max_cost(&mut app.view.iter().map(|s| s.cost));
+            let rows = app
+                .view
+                .iter()
+                .map(|s| {
+                    Row::new(vec![
+                        Cell::from(short_date(&s.ended)).style(Style::new().fg(DIM)),
+                        Cell::from(s.project.clone()).style(Style::new().fg(FG)),
+                        Cell::from(s.messages.to_string()),
+                        Cell::from(human(s.usage.total())).style(Style::new().fg(PURPLE)),
+                        Cell::from(s.tool_calls().to_string()),
+                        cost_cell(s.cost),
+                        Cell::from(bar(s.cost, mx, 12)).style(Style::new().fg(cost_color(s.cost))),
+                    ])
+                })
+                .collect();
+            let sort = match app.sort {
+                SortBy::Date => "fecha",
+                SortBy::Cost => "costo",
+                SortBy::Tokens => "tokens",
+            };
+            (
+                rows,
+                vec![
+                    Constraint::Length(17),
+                    Constraint::Min(14),
+                    Constraint::Length(6),
+                    Constraint::Length(9),
+                    Constraint::Length(6),
+                    Constraint::Length(10),
+                    Constraint::Length(13),
+                ],
+                vec!["Fin", "Proyecto", "Msgs", "Tokens", "Tools", "Costo~", ""],
+                format!(" sesiones · orden: {sort} "),
+            )
+        }
+        Tab::Projects | Tab::Models => {
+            let (v, t) = if app.tab == Tab::Projects {
+                (&app.sum.by_project, " proyectos ")
+            } else {
+                (&app.sum.by_model, " modelos ")
+            };
+            let mx = max_cost(&mut v.iter().map(|g| g.cost));
+            let rows = v
+                .iter()
+                .map(|g| {
+                    Row::new(vec![
+                        Cell::from(g.name.clone()).style(Style::new().fg(FG)),
+                        Cell::from(g.sessions.to_string()),
+                        Cell::from(human(g.usage.total())).style(Style::new().fg(PURPLE)),
+                        cost_cell(g.cost),
+                        Cell::from(bar(g.cost, mx, 16)).style(Style::new().fg(cost_color(g.cost))),
+                    ])
+                })
+                .collect();
+            (
+                rows,
+                vec![
+                    Constraint::Min(16),
+                    Constraint::Length(6),
+                    Constraint::Length(9),
+                    Constraint::Length(10),
+                    Constraint::Length(17),
+                ],
+                vec!["Nombre", "Ses", "Tokens", "Costo~", ""],
+                t.to_string(),
+            )
+        }
+        Tab::Tools => {
+            let mx = app.sum.tools.first().map_or(0, |t| t.1) as f64;
+            let rows = app
+                .sum
+                .tools
+                .iter()
+                .map(|(n, c)| {
+                    Row::new(vec![
+                        Cell::from(n.clone()).style(Style::new().fg(FG)),
+                        Cell::from(c.to_string()).style(Style::new().fg(YELLOW)),
+                        Cell::from(bar(*c as f64, mx, 24)).style(Style::new().fg(BLUE)),
+                    ])
+                })
+                .collect();
+            (
+                rows,
+                vec![
+                    Constraint::Min(18),
+                    Constraint::Length(8),
+                    Constraint::Length(26),
+                ],
+                vec!["Herramienta", "Llamadas", ""],
+                " herramientas ".to_string(),
+            )
+        }
+    };
+    let table = Table::new(rows, widths)
+        .header(Row::new(head).style(header_style()))
+        .block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(BLUE))
+                .title(Span::styled(title.clone(), Style::new().fg(CYAN))),
+        )
+        .row_highlight_style(Style::new().bg(SEL).add_modifier(Modifier::BOLD))
+        .highlight_symbol("▶ ");
+    (table, title)
+}
+
+fn detail_lines(app: &App) -> Vec<Line<'static>> {
+    let u = match (app.tab, app.state.selected().and_then(|i| app.view.get(i))) {
+        (Tab::Sessions, Some(s)) => &s.usage,
+        _ => &app.sum.usage,
+    };
+    let total = u.total().max(1) as f64;
+    let comp = |name: &str, v: u64, c: Color| {
+        Line::from(vec![
+            Span::styled(format!("{name:<12}"), Style::new().fg(DIM)),
+            Span::styled(format!("{:>8} ", human(v)), Style::new().fg(FG)),
+            Span::styled(bar(v as f64, total, 16), Style::new().fg(c)),
+            Span::styled(
+                format!(" {:>4.1}%", v as f64 / total * 100.0),
+                Style::new().fg(DIM),
+            ),
+        ])
+    };
+    let mut lines = vec![];
+    if let (Tab::Sessions, Some(s)) = (app.tab, app.state.selected().and_then(|i| app.view.get(i)))
+    {
+        lines.push(Line::from(vec![
+            Span::styled(
+                s.project.clone(),
+                Style::new().fg(CYAN).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("  {}", s.model), Style::new().fg(PURPLE)),
+        ]));
+        lines.push(Line::from(Span::styled(
+            format!("{}  →  {}", short_date(&s.started), short_date(&s.ended)),
+            Style::new().fg(DIM),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "composición total de tokens",
+            Style::new().fg(CYAN),
+        )));
+    }
+    lines.push(comp("input", u.input, BLUE));
+    lines.push(comp("output", u.output, GREEN));
+    lines.push(comp("cache-read", u.cache_read, PURPLE));
+    lines.push(comp("cache-write", u.cache_write, YELLOW));
+    if let (Tab::Sessions, Some(s)) = (app.tab, app.state.selected().and_then(|i| app.view.get(i)))
+    {
+        let mut t: Vec<_> = s.tools.iter().collect();
+        t.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+        let tools = t
+            .iter()
+            .take(5)
+            .map(|(n, c)| format!("{n} {c}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        lines.push(Line::from(Span::styled(
+            format!("tools: {tools}"),
+            Style::new().fg(YELLOW),
+        )));
+    }
+    lines
+}
+
 fn draw(f: &mut Frame, app: &mut App) {
-    let [top, bottom, help] = Layout::vertical([
-        Constraint::Percentage(60),
-        Constraint::Min(5),
+    let [tabs_a, cards_a, mid, bottom, help] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(3),
+        Constraint::Min(6),
+        Constraint::Length(9),
         Constraint::Length(1),
     ])
     .areas(f.area());
-    let total: f64 = app.sessions.iter().map(|s| s.cost).sum();
-    let rows = app.sessions.iter().map(|s| {
-        Row::new(vec![
-            Cell::from(short_date(&s.ended)),
-            Cell::from(s.project.clone()),
-            Cell::from(s.messages.to_string()),
-            Cell::from(human(s.usage.total())),
-            Cell::from(s.tool_calls().to_string()),
-            Cell::from(format!("${:.2}", s.cost)),
-        ])
-    });
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(17),
-            Constraint::Min(14),
-            Constraint::Length(6),
-            Constraint::Length(9),
-            Constraint::Length(7),
-            Constraint::Length(9),
-        ],
-    )
-    .header(
-        Row::new(["Fin", "Proyecto", "Msgs", "Tokens", "Tools", "Costo~"])
-            .style(Style::new().add_modifier(Modifier::BOLD).fg(Color::Cyan)),
-    )
-    .block(Block::new().borders(Borders::ALL).title(format!(
-        " mcp-peek · {} sesiones · total ~${:.2} · {} ",
-        app.sessions.len(),
-        total,
-        app.note
-    )))
-    .row_highlight_style(Style::new().bg(Color::DarkGray))
-    .highlight_symbol("▶ ");
-    f.render_stateful_widget(table, top, &mut app.state);
 
-    let detail: Vec<ListItem> = match app.state.selected().and_then(|i| app.sessions.get(i)) {
-        Some(s) => {
-            let mut tools: Vec<_> = s.tools.iter().collect();
-            tools.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
-            let mut v = vec![
-                ListItem::new(format!("sesión {}  ·  modelo {}", s.id, s.model)),
-                ListItem::new(format!(
-                    "in {}  out {}  cache-read {}  cache-write {}",
-                    human(s.usage.input),
-                    human(s.usage.output),
-                    human(s.usage.cache_read),
-                    human(s.usage.cache_write)
-                )),
-            ];
-            v.extend(
-                tools
-                    .into_iter()
-                    .take(8)
-                    .map(|(n, c)| ListItem::new(format!("  {n:<20} {c}"))),
-            );
-            v
-        }
-        None => vec![ListItem::new("sin sesiones")],
+    // pestañas + filtro
+    let idx = TABS.iter().position(|(_, t)| *t == app.tab).unwrap_or(0);
+    let [tabs_l, filt_a] =
+        Layout::horizontal([Constraint::Min(30), Constraint::Length(28)]).areas(tabs_a);
+    f.render_widget(
+        Tabs::new(TABS.iter().map(|(n, _)| *n))
+            .select(idx)
+            .style(Style::new().fg(DIM))
+            .highlight_style(
+                Style::new()
+                    .fg(CYAN)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+            )
+            .divider(" │ "),
+        tabs_l,
+    );
+    let filt = if app.typing {
+        Line::from(vec![
+            Span::styled("/ ", Style::new().fg(YELLOW)),
+            Span::raw(format!("{}▌", app.filter)),
+        ])
+    } else if app.filter.is_empty() {
+        Line::from(Span::styled("/ para filtrar", Style::new().fg(DIM)))
+    } else {
+        Line::from(Span::styled(
+            format!("filtro: {}", app.filter),
+            Style::new().fg(YELLOW),
+        ))
     };
+    f.render_widget(Paragraph::new(filt).right_aligned(), filt_a);
+
+    // tarjetas
+    let cards = Layout::horizontal([Constraint::Ratio(1, 4); 4]).split(cards_a);
+    let u = &app.sum.usage;
+    let ctx = (u.input + u.cache_read + u.cache_write).max(1) as f64;
     f.render_widget(
-        List::new(detail).block(Block::new().borders(Borders::ALL).title(" detalle ")),
-        bottom,
+        card("Sesiones", app.sum.sessions.to_string(), CYAN),
+        cards[0],
+    );
+    f.render_widget(card("Tokens", human(u.total()), PURPLE), cards[1]);
+    f.render_widget(
+        card(
+            "Costo estimado",
+            format!("${:.2}", app.sum.cost),
+            cost_color(app.sum.cost / 10.0),
+        ),
+        cards[2],
     );
     f.render_widget(
-        Paragraph::new(
-            "j/k mover · s ordenar (fecha/costo/tokens) · q salir · el costo es una estimación",
-        )
-        .style(Style::new().fg(Color::DarkGray)),
-        help,
+        card(
+            "Cache hit",
+            format!("{:.0}%", u.cache_read as f64 / ctx * 100.0),
+            GREEN,
+        ),
+        cards[3],
     );
+
+    // tabla principal
+    let (table, _) = main_table(app);
+    f.render_stateful_widget(table, mid, &mut app.state);
+
+    // detalle + sparkline
+    let [det_a, spark_a]: [Rect; 2] =
+        Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(bottom);
+    f.render_widget(
+        Paragraph::new(detail_lines(app)).block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(DIM))
+                .title(Span::styled(" detalle ", Style::new().fg(CYAN))),
+        ),
+        det_a,
+    );
+    let last: Vec<_> = app.daily.iter().rev().take(40).rev().collect();
+    let data: Vec<u64> = last.iter().map(|g| (g.cost * 100.0) as u64).collect();
+    let peak = last.iter().map(|g| g.cost).fold(0.0_f64, f64::max);
+    f.render_widget(
+        Sparkline::default()
+            .data(data)
+            .style(Style::new().fg(BLUE))
+            .block(
+                Block::bordered()
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::new().fg(DIM))
+                    .title(Span::styled(
+                        format!(" costo diario · {} días · pico ${peak:.2} ", last.len()),
+                        Style::new().fg(CYAN),
+                    )),
+            ),
+        spark_a,
+    );
+
+    let help_line = if !app.msg.is_empty() {
+        Line::from(Span::styled(app.msg.clone(), Style::new().fg(GREEN)))
+    } else {
+        Line::from(Span::styled(
+            format!(
+                "tab/1-4 vista · j/k mover · s orden · / filtrar · e csv · E json · M md · q salir · {}",
+                app.note
+            ),
+            Style::new().fg(DIM),
+        ))
+    };
+    f.render_widget(Paragraph::new(help_line), help);
 }
 
 fn run(term: &mut DefaultTerminal, mut app: App) -> Result<()> {
     while !app.quit {
         term.draw(|f| draw(f, &mut app))?;
-        if let Event::Key(k) = event::read()? {
-            if k.kind != KeyEventKind::Press {
-                continue;
-            }
+        let Event::Key(k) = event::read()? else {
+            continue;
+        };
+        if k.kind != KeyEventKind::Press {
+            continue;
+        }
+        app.msg.clear();
+        if app.typing {
             match k.code {
-                KeyCode::Char('q') | KeyCode::Esc => app.quit = true,
-                KeyCode::Char('j') | KeyCode::Down => app.mv(1),
-                KeyCode::Char('k') | KeyCode::Up => app.mv(-1),
-                KeyCode::Char('g') | KeyCode::Home => app.state.select(Some(0)),
-                KeyCode::Char('s') => {
-                    app.sort = match app.sort {
-                        SortBy::Date => SortBy::Cost,
-                        SortBy::Cost => SortBy::Tokens,
-                        SortBy::Tokens => SortBy::Date,
-                    };
-                    app.resort();
+                KeyCode::Enter => app.typing = false,
+                KeyCode::Esc => {
+                    app.typing = false;
+                    app.filter.clear();
+                    app.apply();
+                }
+                KeyCode::Backspace => {
+                    app.filter.pop();
+                    app.apply();
+                }
+                KeyCode::Char(c) => {
+                    app.filter.push(c);
+                    app.apply();
                 }
                 _ => {}
             }
+            continue;
+        }
+        match k.code {
+            KeyCode::Char('q') | KeyCode::Esc => app.quit = true,
+            KeyCode::Char('j') | KeyCode::Down => app.mv(1),
+            KeyCode::Char('k') | KeyCode::Up => app.mv(-1),
+            KeyCode::PageDown => app.mv(10),
+            KeyCode::PageUp => app.mv(-10),
+            KeyCode::Char('g') | KeyCode::Home => app.state.select(Some(0)),
+            KeyCode::Char('G') | KeyCode::End => app.state.select(app.rows_len().checked_sub(1)),
+            KeyCode::Char('/') => app.typing = true,
+            KeyCode::Char('1') => app.set_tab(Tab::Sessions),
+            KeyCode::Char('2') => app.set_tab(Tab::Projects),
+            KeyCode::Char('3') => app.set_tab(Tab::Models),
+            KeyCode::Char('4') => app.set_tab(Tab::Tools),
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                let i = TABS.iter().position(|(_, t)| *t == app.tab).unwrap_or(0);
+                app.set_tab(TABS[(i + 1) % TABS.len()].1);
+            }
+            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                let i = TABS.iter().position(|(_, t)| *t == app.tab).unwrap_or(0);
+                app.set_tab(TABS[(i + TABS.len() - 1) % TABS.len()].1);
+            }
+            KeyCode::Char('s') => {
+                app.sort = match app.sort {
+                    SortBy::Date => SortBy::Cost,
+                    SortBy::Cost => SortBy::Tokens,
+                    SortBy::Tokens => SortBy::Date,
+                };
+                app.apply();
+            }
+            KeyCode::Char('e') => app.export(Format::Csv),
+            KeyCode::Char('E') => app.export(Format::Json),
+            KeyCode::Char('M') => app.export(Format::Markdown),
+            _ => {}
         }
     }
     Ok(())
@@ -198,7 +591,7 @@ fn print_summary(sessions: &[Session], note: &str, top: usize) {
         human(u.cache_read),
         human(u.cache_write)
     );
-    let group = |title: &str, v: &[mcp_peek::Group]| {
+    let group = |title: &str, v: &[Group]| {
         println!("{title}");
         for g in v.iter().take(top) {
             println!(
@@ -233,11 +626,13 @@ fn print_summary(sessions: &[Session], note: &str, top: usize) {
 
 fn print_prices(t: &PriceTable) {
     match (&t.source, t.age_secs()) {
-        (Source::Cached(_), Some(a)) => println!(
-            "fuente: caché de LiteLLM, hace {} d ({} modelos)",
-            a / 86400,
-            t.len()
-        ),
+        (Source::Cached(_), Some(a)) => {
+            println!(
+                "fuente: caché de LiteLLM, hace {} d ({} modelos)",
+                a / 86400,
+                t.len()
+            )
+        }
         _ => println!(
             "fuente: tabla built-in por familia (corré --update-prices para bajar los reales)"
         ),
@@ -284,33 +679,117 @@ fn main() -> Result<()> {
         print_prices(&prices);
         return Ok(());
     }
+    let since = match &args.since {
+        Some(s) => Some(parse_since(s).context("--since espera 7d o una fecha YYYY-MM-DD")?),
+        None => None,
+    };
     let sessions =
         scan_with(&root, &prices).with_context(|| format!("leyendo {}", root.display()))?;
+    let sessions = filter(sessions, since.as_deref(), args.project.as_deref());
     let note = match (&prices.source, prices.age_secs()) {
         (Source::Cached(_), Some(a)) => format!("precios de hace {} d", a / 86400),
         _ => "precios built-in".to_string(),
     };
 
+    if let Some(name) = &args.export {
+        let fmt = Format::from_name(name)
+            .with_context(|| format!("formato '{name}' no soportado: usá csv, json o md"))?;
+        let text = fmt.render(&sessions);
+        match &args.output {
+            Some(p) => {
+                std::fs::write(p, text).with_context(|| format!("escribiendo {}", p.display()))?;
+                eprintln!("exportadas {} sesiones a {}", sessions.len(), p.display());
+            }
+            None => print!("{text}"),
+        }
+        return Ok(());
+    }
     if args.summary {
         print_summary(&sessions, &note, args.top);
         return Ok(());
     }
-
-    let mut state = TableState::default();
-    if !sessions.is_empty() {
-        state.select(Some(0));
+    if sessions.is_empty() {
+        bail!(
+            "no hay sesiones para mostrar en {} (revisá --since / --project)",
+            root.display()
+        );
     }
+    let app = App::new(sessions, note);
     let mut term = ratatui::init();
-    let res = run(
-        &mut term,
-        App {
-            note,
-            sessions,
-            state,
-            sort: SortBy::Date,
-            quit: false,
-        },
-    );
+    let res = run(&mut term, app);
     ratatui::restore();
     res
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    use mcp_peek::parse_session;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn sample() -> Vec<Session> {
+        let mk = |id: &str, proj: &str, day: &str, out: u64, model: &str, tool: &str| {
+            let log = format!(
+                r#"{{"type":"assistant","timestamp":"2026-12-{day}T10:00:00Z","cwd":"/x/{proj}","message":{{"id":"m{id}","model":"{model}","usage":{{"input_tokens":1000,"output_tokens":{out},"cache_read_input_tokens":900000,"cache_creation_input_tokens":20000}},"content":[{{"type":"tool_use","id":"t{id}","name":"{tool}"}}]}}}}"#
+            );
+            parse_session(id, proj, &log)
+        };
+        vec![
+            mk("a", "tubetui", "10", 20_000, "claude-sonnet-5-5", "Bash"),
+            mk("b", "mcp-peek", "12", 90_000, "claude-opus-5-5", "Edit"),
+            mk("c", "dotsync", "13", 5_000, "claude-haiku-5-5", "Read"),
+            mk("d", "tubetui", "15", 400_000, "claude-sonnet-5-5", "Bash"),
+        ]
+    }
+
+    fn render(app: &mut App) -> String {
+        let mut term = Terminal::new(TestBackend::new(110, 34)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let w = buf.area.width as usize;
+        buf.content()
+            .chunks(w)
+            .map(|row| {
+                row.iter()
+                    .map(|c| c.symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn renders_all_tabs_and_filter() {
+        let mut app = App::new(sample(), "precios de prueba".into());
+        let s = render(&mut app);
+        println!("{s}");
+        for needle in [
+            "Sesiones",
+            "Costo estimado",
+            "Cache hit",
+            "tubetui",
+            "costo diario",
+            "detalle",
+        ] {
+            assert!(
+                s.contains(needle),
+                "falta '{needle}' en la pestaña Sesiones"
+            );
+        }
+        app.set_tab(Tab::Projects);
+        let s = render(&mut app);
+        println!("{s}");
+        assert!(s.contains("proyectos") && s.contains("mcp-peek"));
+        app.set_tab(Tab::Models);
+        assert!(render(&mut app).contains("claude-opus-5-5"));
+        app.set_tab(Tab::Tools);
+        assert!(render(&mut app).contains("Herramienta"));
+        app.set_tab(Tab::Sessions);
+        app.filter = "tube".into();
+        app.apply();
+        assert_eq!(app.view.len(), 2);
+        assert!(!render(&mut app).contains("mcp-peek  "));
+    }
 }

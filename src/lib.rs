@@ -1,6 +1,7 @@
 //! Lee los logs JSONL de Claude Code (`~/.claude/projects/*/*.jsonl`) y
 //! resume tokens, herramientas y costo estimado por sesión.
 
+pub mod export;
 pub mod pricing;
 
 use serde_json::Value;
@@ -253,6 +254,67 @@ pub fn summarize(sessions: &[Session]) -> Summary {
     sum
 }
 
+/// Costo y tokens por día (por la fecha de fin), ordenado de más viejo a más nuevo.
+pub fn daily(sessions: &[Session]) -> Vec<Group> {
+    let mut m: BTreeMap<&str, Group> = BTreeMap::new();
+    for s in sessions {
+        let day = s.ended.get(..10).unwrap_or("?");
+        let g = m.entry(day).or_insert_with(|| Group {
+            name: day.to_string(),
+            ..Default::default()
+        });
+        g.sessions += 1;
+        g.usage.add(&s.usage);
+        g.cost += s.cost;
+    }
+    m.into_values().collect()
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// Fecha UTC `YYYY-MM-DD` de hace `n` días.
+pub fn days_ago(n: u32) -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (y, m, d) = civil_from_days(secs / 86_400 - i64::from(n));
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Acepta `7d` (hace 7 días) o una fecha `YYYY-MM-DD`.
+pub fn parse_since(s: &str) -> Option<String> {
+    if let Some(n) = s.strip_suffix('d').and_then(|n| n.parse::<u32>().ok()) {
+        return Some(days_ago(n));
+    }
+    let b = s.as_bytes();
+    (s.len() == 10 && b[4] == b'-' && b[7] == b'-').then(|| s.to_string())
+}
+
+/// Filtra por fecha de fin (`since`, inclusive) y por texto en el nombre del proyecto.
+pub fn filter(sessions: Vec<Session>, since: Option<&str>, project: Option<&str>) -> Vec<Session> {
+    let project = project.map(str::to_lowercase);
+    sessions
+        .into_iter()
+        .filter(|s| since.is_none_or(|d| s.ended.get(..10).unwrap_or("") >= d))
+        .filter(|s| {
+            project
+                .as_ref()
+                .is_none_or(|p| s.project.to_lowercase().contains(p))
+        })
+        .collect()
+}
+
 /// Ruta por defecto: `~/.claude/projects`.
 pub fn default_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
@@ -323,6 +385,25 @@ basura que no es json
         assert_eq!(sum.by_project[0].name, "otro");
         assert_eq!(sum.by_model.len(), 1);
         assert_eq!(sum.tools.iter().find(|(t, _)| t == "Bash").unwrap().1, 2);
+    }
+
+    #[test]
+    fn dates_daily_and_filter() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(19_000), (2022, 1, 8));
+        assert_eq!(parse_since("2026-12-01").as_deref(), Some("2026-12-01"));
+        assert!(parse_since("7d").is_some() && parse_since("hola").is_none());
+        let a = parse_session("a", "alfa", LOG);
+        let mut b = parse_session("b", "Beta", LOG);
+        b.ended = "2025-01-01T00:00:00Z".into();
+        b.project = "Beta".into();
+        let d = daily(&[a.clone(), b.clone()]);
+        assert_eq!(d.len(), 2);
+        assert!(d[0].name < d[1].name);
+        let all = vec![a, b];
+        assert_eq!(filter(all.clone(), Some("2026-01-01"), None).len(), 1);
+        assert_eq!(filter(all.clone(), None, Some("BET")).len(), 1);
+        assert_eq!(filter(all, None, None).len(), 2);
     }
 
     #[test]
