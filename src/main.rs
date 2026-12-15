@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use mcp_peek::{Session, default_root, human, scan};
+use mcp_peek::{PriceTable, Session, default_root, human, pricing::Source, scan_with};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout},
@@ -20,6 +20,15 @@ struct Args {
     /// Imprimir un resumen en texto y salir (sin TUI)
     #[arg(long)]
     summary: bool,
+    /// Mostrar en la terminal los precios en uso (USD por millón de tokens) y salir
+    #[arg(long)]
+    prices: bool,
+    /// Descargar los precios ahora y salir
+    #[arg(long)]
+    update_prices: bool,
+    /// No usar la red (usa la caché de precios o los built-in)
+    #[arg(long)]
+    offline: bool,
     /// Cantidad de sesiones en el resumen
     #[arg(long, default_value_t = 10)]
     top: usize,
@@ -33,6 +42,7 @@ enum SortBy {
 }
 
 struct App {
+    note: String,
     sessions: Vec<Session>,
     state: TableState,
     sort: SortBy,
@@ -97,9 +107,10 @@ fn draw(f: &mut Frame, app: &mut App) {
             .style(Style::new().add_modifier(Modifier::BOLD).fg(Color::Cyan)),
     )
     .block(Block::new().borders(Borders::ALL).title(format!(
-        " mcp-peek · {} sesiones · total ~${:.2} ",
+        " mcp-peek · {} sesiones · total ~${:.2} · {} ",
         app.sessions.len(),
-        total
+        total,
+        app.note
     )))
     .row_highlight_style(Style::new().bg(Color::DarkGray))
     .highlight_symbol("▶ ");
@@ -169,32 +180,119 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> Result<()> {
     Ok(())
 }
 
+fn print_summary(sessions: &[Session], note: &str, top: usize) {
+    let sum = mcp_peek::summarize(sessions);
+    let u = &sum.usage;
+    println!("RESUMEN  ({note})");
+    println!(
+        "{} sesiones · {} mensajes · {} tokens · costo estimado ${:.2}",
+        sum.sessions,
+        sum.messages,
+        human(u.total()),
+        sum.cost
+    );
+    println!(
+        "tokens: in {} · out {} · cache-read {} · cache-write {}\n",
+        human(u.input),
+        human(u.output),
+        human(u.cache_read),
+        human(u.cache_write)
+    );
+    let group = |title: &str, v: &[mcp_peek::Group]| {
+        println!("{title}");
+        for g in v.iter().take(top) {
+            println!(
+                "  {:<30} {:>3} ses {:>8} tok  ${:>8.2}",
+                g.name,
+                g.sessions,
+                human(g.usage.total()),
+                g.cost
+            );
+        }
+        println!();
+    };
+    group("POR PROYECTO", &sum.by_project);
+    group("POR MODELO", &sum.by_model);
+    println!("HERRAMIENTAS MÁS USADAS");
+    for (t, n) in sum.tools.iter().take(top) {
+        println!("  {t:<30} {n:>6}");
+    }
+    println!("\nÚLTIMAS SESIONES");
+    for s in sessions.iter().take(top) {
+        println!(
+            "  {}  {:<22} {:>5} msgs {:>8} tok {:>4} tools  ${:.2}",
+            short_date(&s.ended),
+            s.project,
+            s.messages,
+            human(s.usage.total()),
+            s.tool_calls(),
+            s.cost
+        );
+    }
+}
+
+fn print_prices(t: &PriceTable) {
+    match (&t.source, t.age_secs()) {
+        (Source::Cached(_), Some(a)) => println!(
+            "fuente: caché de LiteLLM, hace {} d ({} modelos)",
+            a / 86400,
+            t.len()
+        ),
+        _ => println!(
+            "fuente: tabla built-in por familia (corré --update-prices para bajar los reales)"
+        ),
+    }
+    println!("USD por millón de tokens\n");
+    println!(
+        "{:<36} {:>8} {:>8} {:>11} {:>12}",
+        "modelo", "input", "output", "cache-read", "cache-write"
+    );
+    let row = |name: &str, p: mcp_peek::Price| {
+        println!(
+            "{name:<36} {:>8.2} {:>8.2} {:>11.2} {:>12.2}",
+            p.input, p.output, p.cache_read, p.cache_write
+        )
+    };
+    if t.is_empty() {
+        for f in ["opus", "sonnet", "haiku"] {
+            row(f, mcp_peek::Price::for_model(f));
+        }
+    } else {
+        for (name, p) in t.models() {
+            row(name, p);
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let root = args
         .dir
         .or_else(default_root)
         .context("no pude determinar ~/.claude/projects")?;
-    let sessions = scan(&root).with_context(|| format!("leyendo {}", root.display()))?;
+    if args.update_prices {
+        let t = PriceTable::refresh().context("no pude descargar los precios")?;
+        println!(
+            "{} modelos actualizados ({})",
+            t.len(),
+            mcp_peek::pricing::SOURCE_URL
+        );
+        return Ok(());
+    }
+    let prices = PriceTable::load(args.offline);
+    if args.prices {
+        print_prices(&prices);
+        return Ok(());
+    }
+    let sessions =
+        scan_with(&root, &prices).with_context(|| format!("leyendo {}", root.display()))?;
+    let note = match (&prices.source, prices.age_secs()) {
+        (Source::Cached(_), Some(a)) => format!("precios de hace {} d", a / 86400),
+        _ => "precios built-in".to_string(),
+    };
 
     if args.summary {
-        let total: f64 = sessions.iter().map(|s| s.cost).sum();
-        println!(
-            "{} sesiones, costo estimado total ${:.2}",
-            sessions.len(),
-            total
-        );
-        for s in sessions.iter().take(args.top) {
-            println!(
-                "{}  {:<24} {:>5} msgs {:>8} tok {:>4} tools  ${:.2}",
-                short_date(&s.ended),
-                s.project,
-                s.messages,
-                human(s.usage.total()),
-                s.tool_calls(),
-                s.cost
-            );
-        }
+        print_summary(&sessions, &note, args.top);
         return Ok(());
     }
 
@@ -206,6 +304,7 @@ fn main() -> Result<()> {
     let res = run(
         &mut term,
         App {
+            note,
             sessions,
             state,
             sort: SortBy::Date,

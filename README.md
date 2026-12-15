@@ -24,8 +24,12 @@ Funciona en Linux, macOS y Windows (lee `~/.claude/projects`).
 
 ```sh
 mcp-peek                 # TUI
-mcp-peek --summary       # tabla en texto, sin TUI
+mcp-peek --summary       # resumen en texto: totales, por proyecto, por modelo, tools, últimas sesiones
+mcp-peek --prices        # muestra los precios en uso (USD por millón de tokens)
+mcp-peek --update-prices # baja los precios ahora
+mcp-peek --offline       # no usa la red
 mcp-peek --dir RUTA      # otra carpeta de logs
+mcp-peek --top N         # filas por sección en --summary
 ```
 
 Teclas: `j`/`k` o flechas para moverte, `g` al inicio, `s` cambia el orden
@@ -40,15 +44,24 @@ for s in sesiones {
 }
 ```
 
-`parse_session` te deja parsear un `.jsonl` suelto, y `Price` te deja usar tus
-propios precios.
+`scan` usa precios built-in y no toca la red; para los precios actualizados
+usá `scan_with(&root, &PriceTable::load(false))`. `summarize(&sesiones)` arma
+los totales por proyecto, modelo y herramienta.
 
-## Sobre el costo
+## Precios (se actualizan solos)
 
-Es una **estimación**: usa precios por millón de tokens por familia de modelo
-(opus / sonnet / haiku) que están en `src/pricing.rs` y pueden quedar
-desactualizados. Los tokens sí salen tal cual de los logs (se deduplican los
-mensajes que Claude Code escribe en varias líneas).
+El costo es una **estimación**. Los precios por modelo salen del JSON público de
+[LiteLLM](https://github.com/BerriAI/litellm) y se guardan en caché
+(`~/.cache/mcp-peek/prices.json`; en macOS `~/Library/Caches`, en Windows
+`%LOCALAPPDATA%`). Si la caché tiene más de 7 días, la próxima ejecución la
+refresca sola.
+
+- Es **un único GET** a `raw.githubusercontent.com`, sin enviar ningún dato tuyo.
+- Si falla la red, usa la caché vieja; si no hay caché, una tabla built-in por familia.
+- `--offline` evita cualquier request; `--prices` te muestra qué se está usando.
+
+Los tokens salen tal cual de los logs (se deduplican los mensajes que Claude
+Code escribe en varias líneas).
 
 ## Desarrollo
 

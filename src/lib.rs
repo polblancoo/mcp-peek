@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-pub use pricing::Price;
+pub use pricing::{Price, PriceTable};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Usage {
@@ -59,8 +59,18 @@ fn u(v: &Value, k: &str) -> u64 {
     v.get(k).and_then(Value::as_u64).unwrap_or(0)
 }
 
-/// Parsea el contenido de un archivo `.jsonl` de una sesión.
+/// Parsea una sesión con los precios built-in.
 pub fn parse_session(id: &str, fallback_project: &str, text: &str) -> Session {
+    parse_session_with(id, fallback_project, text, &PriceTable::builtin())
+}
+
+/// Parsea el contenido de un archivo `.jsonl` de una sesión con una tabla de precios.
+pub fn parse_session_with(
+    id: &str,
+    fallback_project: &str,
+    text: &str,
+    prices: &PriceTable,
+) -> Session {
     let mut s = Session {
         id: id.to_string(),
         project: fallback_project.to_string(),
@@ -133,12 +143,17 @@ pub fn parse_session(id: &str, fallback_project: &str, text: &str) -> Session {
         .max_by_key(|(_, n)| *n)
         .map(|(m, _)| m)
         .unwrap_or_default();
-    s.cost = Price::for_model(&s.model).cost(&s.usage);
+    s.cost = prices.price(&s.model).cost(&s.usage);
     s
 }
 
 /// Recorre `root/*/*.jsonl` y devuelve las sesiones, la más reciente primero.
 pub fn scan(root: &Path) -> std::io::Result<Vec<Session>> {
+    scan_with(root, &PriceTable::builtin())
+}
+
+/// Igual que [`scan`] pero con tu tabla de precios (p. ej. `PriceTable::load(false)`).
+pub fn scan_with(root: &Path, prices: &PriceTable) -> std::io::Result<Vec<Session>> {
     let mut out = Vec::new();
     for proj in std::fs::read_dir(root)? {
         let proj = proj?.path();
@@ -159,7 +174,7 @@ pub fn scan(root: &Path) -> std::io::Result<Vec<Session>> {
                 continue;
             };
             let id = f.file_stem().and_then(|n| n.to_str()).unwrap_or("?");
-            let mut s = parse_session(id, &pname, &text);
+            let mut s = parse_session_with(id, &pname, &text, prices);
             if s.messages == 0 {
                 continue;
             }
@@ -169,6 +184,73 @@ pub fn scan(root: &Path) -> std::io::Result<Vec<Session>> {
     }
     out.sort_by(|a, b| b.ended.cmp(&a.ended));
     Ok(out)
+}
+
+/// Totales de un grupo de sesiones (por proyecto o por modelo).
+#[derive(Debug, Clone, Default)]
+pub struct Group {
+    pub name: String,
+    pub sessions: u32,
+    pub usage: Usage,
+    pub cost: f64,
+}
+
+/// Resumen global de un conjunto de sesiones.
+#[derive(Debug, Clone, Default)]
+pub struct Summary {
+    pub sessions: usize,
+    pub messages: u32,
+    pub usage: Usage,
+    pub cost: f64,
+    /// Ordenado por costo, de mayor a menor.
+    pub by_project: Vec<Group>,
+    pub by_model: Vec<Group>,
+    /// Herramientas más usadas, de mayor a menor.
+    pub tools: Vec<(String, u32)>,
+}
+
+fn group_by<'a>(sessions: &'a [Session], key: impl Fn(&'a Session) -> &'a str) -> Vec<Group> {
+    let mut m: BTreeMap<&str, Group> = BTreeMap::new();
+    for s in sessions {
+        let g = m.entry(key(s)).or_insert_with(|| Group {
+            name: key(s).to_string(),
+            ..Default::default()
+        });
+        g.sessions += 1;
+        g.usage.add(&s.usage);
+        g.cost += s.cost;
+    }
+    let mut v: Vec<Group> = m.into_values().collect();
+    v.sort_by(|a, b| b.cost.total_cmp(&a.cost));
+    v
+}
+
+pub fn summarize(sessions: &[Session]) -> Summary {
+    let mut sum = Summary {
+        sessions: sessions.len(),
+        ..Default::default()
+    };
+    let mut tools: BTreeMap<&str, u32> = BTreeMap::new();
+    for s in sessions {
+        sum.messages += s.messages;
+        sum.usage.add(&s.usage);
+        sum.cost += s.cost;
+        for (t, n) in &s.tools {
+            *tools.entry(t).or_default() += n;
+        }
+    }
+    sum.by_project = group_by(sessions, |s| s.project.as_str());
+    sum.by_model = group_by(sessions, |s| {
+        if s.model.is_empty() {
+            "?"
+        } else {
+            s.model.as_str()
+        }
+    });
+    let mut t: Vec<(String, u32)> = tools.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    t.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    sum.tools = t;
+    sum
 }
 
 /// Ruta por defecto: `~/.claude/projects`.
@@ -227,6 +309,20 @@ basura que no es json
         let v = scan(d.path()).unwrap();
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].id, "s1");
+    }
+
+    #[test]
+    fn summarize_groups_and_sorts() {
+        let a = parse_session("a", "pa", LOG);
+        let mut b = parse_session("b", "pb", LOG);
+        b.project = "otro".into();
+        b.cost = a.cost * 10.0;
+        let sum = summarize(&[a.clone(), b]);
+        assert_eq!(sum.sessions, 2);
+        assert_eq!(sum.usage.output, 40);
+        assert_eq!(sum.by_project[0].name, "otro");
+        assert_eq!(sum.by_model.len(), 1);
+        assert_eq!(sum.tools.iter().find(|(t, _)| t == "Bash").unwrap().1, 2);
     }
 
     #[test]
