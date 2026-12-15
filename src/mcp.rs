@@ -16,6 +16,7 @@ const SUPPORTED: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_TEXT: usize = 100_000;
 
 pub struct Ctx {
+    pub config: crate::config::Config,
     pub root: PathBuf,
     pub prices: PriceTable,
 }
@@ -149,16 +150,23 @@ fn call(ctx: &Ctx, name: &str, a: &Value) -> Result<Value, RpcErr> {
                             .ok()
                             .and_then(|v| v.parse().ok())
                     })
-                    .ok_or("pass `budget` (USD) or set MCP_PEEK_BUDGET")?;
+                    .or(ctx.config.cap.budget)
+                    .ok_or("pass `budget` (USD), set MCP_PEEK_BUDGET or `mcp-peek config set cap.budget`")?;
                 if limit <= 0.0 {
                     return Err("`budget` must be greater than 0".into());
                 }
                 let period = match a.get("period").and_then(Value::as_str) {
                     Some(p) => Period::from_name(p).ok_or("`period` expects day, week or month")?,
-                    None => Period::Month,
+                    None => Period::from_name(&ctx.config.cap.period).unwrap_or(Period::Month),
                 };
                 let all = scan_with(&ctx.root, &ctx.prices).map_err(|e| e.to_string())?;
-                let st = budget::status(&all, limit, period, &days_ago(0));
+                let st = budget::status_with(
+                    &all,
+                    limit,
+                    period,
+                    &days_ago(0),
+                    f64::from(ctx.config.cap.warn_at.clamp(1, 100)) / 100.0,
+                );
                 Ok(serde_json::to_string_pretty(&json!({
                     "period": period.label(), "since": st.start, "limit_usd": st.limit, "spent_usd": st.spent,
                     "percent": (st.ratio() * 100.0).round(),
@@ -300,6 +308,7 @@ mod tests {
         std::fs::create_dir(&p).unwrap();
         std::fs::write(p.join("s1.jsonl"), LOG).unwrap();
         let c = Ctx {
+            config: crate::config::Config::default(),
             root: d.path().to_path_buf(),
             prices: PriceTable::builtin(),
         };
@@ -424,6 +433,7 @@ mod tests {
             (json!("ok"), json!("7 días"))
         );
         let bad = Ctx {
+            config: crate::config::Config::default(),
             root: "/no/existe".into(),
             prices: PriceTable::builtin(),
         };

@@ -38,12 +38,49 @@ TUI) cuando van a una terminal. Se apagan solos si la salida va a un pipe o a un
 archivo, si existe la variable `NO_COLOR` o con `--color never`; `--color always`
 los fuerza (por ejemplo para `less -R`). Los exports (`--export`) nunca llevan color.
 
+### Configuración y modos
+
+`mcp-peek` guarda sus preferencias en un archivo (`mcp-peek config path` te dice dónde;
+por defecto `~/.config/mcp-peek/config.toml`) y se maneja desde la propia herramienta:
+
+```sh
+mcp-peek config                      # muestra todo lo configurado
+mcp-peek config set mode cap         # cambia un valor
+mcp-peek config set cap.budget 60
+```
+
+Tres **modos** (`mode`), también ciclables dentro del TUI con la tecla `m` (se guarda solo):
+
+| Modo | Qué muestra |
+|---|---|
+| `info` | solo datos, sin barras ni alertas (por defecto) |
+| `cap` | **tope de gasto**: barra y alertas al llegar a `cap.warn_at` % (80 por defecto) y al 100 % |
+| `plan` | para quien paga un abono fijo: cuánto vale lo que usaste (a precio API) frente a `plan.monthly_price`, **sin alertas rojas** |
+
+| Clave | Valores |
+|---|---|
+| `mode` | `info`, `cap`, `plan` |
+| `cap.budget` | tope en USD (`none` lo quita) |
+| `cap.period` | `day`, `week`, `month` |
+| `cap.warn_at` | 1-100 |
+| `plan.monthly_price` | lo que pagás por mes en USD |
+| `display.color` | `auto`, `always`, `never` |
+| `display.top` | filas por sección en `--summary` |
+| `display.default_tab` | `sessions`, `projects`, `models`, `tools` |
+| `prices.offline` | `true`/`false` |
+| `prices.refresh_days` | cada cuántos días se renuevan los precios |
+
+Precedencia: **opciones de línea de comandos > variables de entorno > archivo**. Un
+`--budget 60` puntual fuerza el modo `cap` sin tocar tu archivo. El archivo es TOML
+común: podés editarlo a mano, y si tiene una clave mal escrita te avisa en vez de ignorarla.
+
 ### Presupuesto y alertas
 
 ```sh
 mcp-peek --budget 60                      # barra de presupuesto en el TUI y en --summary
 mcp-peek --budget 60 --budget-period week # day, week (últimos 7 días) o month (por defecto)
 mcp-peek --budget 60 --check-budget       # sin TUI: imprime el estado y sale con 0 / 1 / 2
+mcp-peek --check-budget                   # usa cap.budget del archivo de configuración
 mcp-peek --budget 60 --check-budget --notify   # además, notificación de escritorio
 export MCP_PEEK_BUDGET=60                 # para no repetir --budget
 ```
@@ -82,6 +119,7 @@ Dentro del TUI: `e` exporta CSV, `E` JSON y `M` Markdown a
 | `s` | ordenar sesiones: fecha → costo → tokens |
 | `/` | filtrar por proyecto (`Enter` fija, `Esc` limpia) |
 | `e` `E` `M` | exportar CSV / JSON / Markdown |
+| `m` | cambiar de modo: info → cap → plan (se guarda) |
 | `q` | salir |
 
 ## Servidor MCP
@@ -112,7 +150,7 @@ Para Claude Desktop, en `claude_desktop_config.json`:
 - Lee tus logs locales cada vez que se la consulta; **no modifica nada** ni escribe archivos.
 - Por defecto no usa la red: usa la caché de precios (`mcp-peek --update-prices` la renueva) o `serve --online` para permitir refrescarla.
 - Ojo con la privacidad: le entrega al modelo los nombres de tus proyectos, fechas y costos.
-- Si no definís `budget`, `budget_status` usa la variable de entorno `MCP_PEEK_BUDGET`.
+- Si no pasás `budget`, `budget_status` usa `MCP_PEEK_BUDGET` o `cap.budget` de tu configuración.
 
 - MCP Registry name: `mcp-name: io.github.polblancoo/mcp-peek`
 

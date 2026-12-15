@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use mcp_peek::budget::{self, Level, Period, Status as Budget};
+use mcp_peek::budget::{Banner as Budget, Level};
+use mcp_peek::config::{self, Config, Mode};
 use mcp_peek::export::Format;
 use mcp_peek::{
     Group, PriceTable, Session, Summary, daily, days_ago, default_root, filter, human, parse_since,
@@ -23,6 +24,29 @@ enum Cmd {
         /// Permitir bajar los precios de la red si la caché está vencida (por defecto, offline)
         #[arg(long)]
         online: bool,
+    },
+    /// Ver o cambiar la configuración (modo info / cap / plan, tope, colores...)
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigCmd>,
+    },
+}
+
+#[derive(clap::Subcommand, Clone)]
+enum ConfigCmd {
+    /// Mostrar la configuración actual (por defecto)
+    Show,
+    /// Mostrar la ruta del archivo de configuración
+    Path,
+    /// Crear el archivo con los valores por defecto, si no existe
+    Init,
+    /// Cambiar un valor: mcp-peek config set mode cap
+    Set {
+        /// Clave, por ejemplo mode, cap.budget, plan.monthly_price, display.color
+        key: String,
+        /// Valor nuevo
+        #[arg(allow_hyphen_values = true)]
+        value: String,
     },
 }
 
@@ -63,20 +87,20 @@ struct Args {
     #[arg(long, env = "MCP_PEEK_BUDGET")]
     budget: Option<f64>,
     /// Período del presupuesto: day, week (7 días) o month (por defecto)
-    #[arg(long, env = "MCP_PEEK_BUDGET_PERIOD", default_value = "month")]
-    budget_period: String,
+    #[arg(long, env = "MCP_PEEK_BUDGET_PERIOD")]
+    budget_period: Option<String>,
     /// Sin TUI: imprime el estado del presupuesto y sale con 0 (ok), 1 (cerca) o 2 (excedido)
-    #[arg(long, requires = "budget")]
+    #[arg(long)]
     check_budget: bool,
     /// Con --check-budget: además manda una notificación de escritorio si hay alerta
     #[arg(long, requires = "check_budget")]
     notify: bool,
     /// Colores en la salida de texto: auto (por defecto), always o never. Los exports nunca llevan color
-    #[arg(long, default_value = "auto")]
-    color: String,
+    #[arg(long)]
+    color: Option<String>,
     /// Filas por sección en --summary
-    #[arg(long, default_value_t = 10)]
-    top: usize,
+    #[arg(long)]
+    top: Option<usize>,
 }
 
 // Paleta Tokyo Night
@@ -115,6 +139,10 @@ const TABS: [(&str, Tab); 4] = [
 struct App {
     note: String,
     budget: Option<Budget>,
+    mode: Mode,
+    cap_b: Option<Budget>,
+    plan_b: Option<Budget>,
+    cfg: Config,
     all: Vec<Session>,
     view: Vec<Session>,
     sum: Summary,
@@ -133,6 +161,10 @@ impl App {
         let mut a = App {
             note,
             budget,
+            mode: Mode::Info,
+            cap_b: None,
+            plan_b: None,
+            cfg: Config::default(),
             all,
             view: vec![],
             sum: Summary::default(),
@@ -187,6 +219,25 @@ impl App {
             let i = self.state.selected().unwrap_or(0) as isize + d;
             self.state.select(Some(i.clamp(0, n as isize - 1) as usize));
         }
+    }
+
+    /// Guarda la config y los banners de cada modo para poder cambiar de modo con `m`.
+    fn setup(&mut self, cfg: Config, cap: Option<Budget>, plan: Option<Budget>) {
+        self.mode = cfg.mode;
+        self.cfg = cfg;
+        self.cap_b = cap;
+        self.plan_b = plan;
+    }
+
+    /// Pasa al modo siguiente (info → cap → plan) y actualiza la barra. No guarda en disco.
+    fn next_mode(&mut self) {
+        self.mode = self.mode.next();
+        self.cfg.mode = self.mode;
+        self.budget = match self.mode {
+            Mode::Info => None,
+            Mode::Cap => self.cap_b.clone(),
+            Mode::Plan => self.plan_b.clone(),
+        };
     }
 
     fn set_tab(&mut self, t: Tab) {
@@ -551,7 +602,8 @@ fn draw(f: &mut Frame, app: &mut App) {
     } else {
         Line::from(Span::styled(
             format!(
-                "tab/1-4 vista · j/k mover · s orden · / filtrar · e csv · E json · M md · q salir · {}",
+                "tab/1-4 vista · j/k mover · s orden · / filtrar · m modo:{} · e csv · E json · M md · q salir · {}",
+                app.mode.name(),
                 app.note
             ),
             Style::new().fg(DIM),
@@ -618,6 +670,14 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> Result<()> {
                     SortBy::Tokens => SortBy::Date,
                 };
                 app.apply();
+            }
+            KeyCode::Char('m') => {
+                app.next_mode();
+                app.msg = match (app.cfg.save(), app.cfg.missing_hint()) {
+                    (_, Some(h)) => format!("modo {}: {h}", app.mode.name()),
+                    (Ok(_), None) => format!("modo {} (guardado)", app.mode.name()),
+                    (Err(e), None) => format!("modo {} (no pude guardar: {e})", app.mode.name()),
+                };
             }
             KeyCode::Char('e') => app.export(Format::Csv),
             KeyCode::Char('E') => app.export(Format::Json),
@@ -844,17 +904,93 @@ fn notify(title: &str, body: &str) {
     let _ = (title, body);
 }
 
+fn parse_tab(s: &str) -> Tab {
+    match s {
+        "projects" => Tab::Projects,
+        "models" => Tab::Models,
+        "tools" => Tab::Tools,
+        _ => Tab::Sessions,
+    }
+}
+
+fn run_config(action: Option<ConfigCmd>, mut cfg: Config) -> Result<()> {
+    let path = config::config_path();
+    let shown = path
+        .as_ref()
+        .map_or_else(|| "?".to_string(), |p| p.display().to_string());
+    match action {
+        None | Some(ConfigCmd::Show) => {
+            let exists = path.as_ref().is_some_and(|p| p.exists());
+            let note = if exists {
+                ""
+            } else {
+                "  (todavía no existe: valores por defecto)"
+            };
+            println!("config: {shown}{note}\n");
+            for (k, v) in cfg.entries() {
+                println!("  {k:<22} {v}");
+            }
+            println!(
+                "\nmodos: info (solo mostrar) · cap (tope de gasto con alertas) · plan (comparar con tu abono)"
+            );
+            println!(
+                "cambiar: mcp-peek config set <clave> <valor>   ej: mcp-peek config set mode cap"
+            );
+            if let Some(h) = cfg.missing_hint() {
+                println!("\n⚠ {h}");
+            }
+        }
+        Some(ConfigCmd::Path) => println!("{shown}"),
+        Some(ConfigCmd::Init) => {
+            if path.as_ref().is_some_and(|p| p.exists()) {
+                println!("ya existe: {shown}");
+            } else {
+                let p = cfg.save().map_err(anyhow::Error::msg)?;
+                println!("creada: {}", p.display());
+            }
+        }
+        Some(ConfigCmd::Set { key, value }) => {
+            cfg.set(&key, &value).map_err(anyhow::Error::msg)?;
+            let p = cfg.save().map_err(anyhow::Error::msg)?;
+            println!("{key} = {value}   (guardado en {})", p.display());
+            if let Some(h) = cfg.missing_hint() {
+                println!("⚠ {h}");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
-    let paint = paint_for(&args.color)?;
+    let mut cfg = Config::load().map_err(anyhow::Error::msg)?;
+    if let Some(Cmd::Config { action }) = &args.cmd {
+        return run_config(action.clone(), cfg);
+    }
+    // precedencia: opciones > variables de entorno > archivo de configuración
+    if let Some(b) = args.budget {
+        if b <= 0.0 {
+            bail!("--budget tiene que ser mayor que 0");
+        }
+        cfg.cap.budget = Some(b);
+        cfg.mode = Mode::Cap;
+    }
+    if let Some(p) = &args.budget_period {
+        cfg.set("cap.period", p).map_err(anyhow::Error::msg)?;
+    }
+    let paint = paint_for(args.color.as_deref().unwrap_or(&cfg.display.color))?;
+    let top = args.top.unwrap_or(cfg.display.top);
+    let offline = args.offline || cfg.prices.offline;
     let root = args
         .dir
+        .clone()
         .or_else(default_root)
         .context("no pude determinar ~/.claude/projects")?;
-    if let Some(Cmd::Serve { online }) = args.cmd {
+    if let Some(Cmd::Serve { online }) = &args.cmd {
         let ctx = mcp_peek::mcp::Ctx {
+            config: cfg.clone(),
             root,
-            prices: PriceTable::load(!online),
+            prices: PriceTable::load(!*online),
         };
         return Ok(mcp_peek::mcp::serve(
             std::io::stdin().lock(),
@@ -871,7 +1007,7 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let prices = PriceTable::load(args.offline);
+    let prices = PriceTable::load_with(offline, cfg.prices.refresh_days * 86_400);
     if args.prices {
         out(&prices_text(&prices, paint));
         return Ok(());
@@ -882,17 +1018,14 @@ fn main() -> Result<()> {
     };
     let sessions =
         scan_with(&root, &prices).with_context(|| format!("leyendo {}", root.display()))?;
-    // el presupuesto mira todo el gasto, sin los filtros --since/--project
-    let bstatus = match args.budget {
-        Some(limit) => {
-            if limit <= 0.0 {
-                bail!("--budget tiene que ser mayor que 0");
-            }
-            let period = Period::from_name(&args.budget_period)
-                .context("--budget-period espera day, week o month")?;
-            Some(budget::status(&sessions, limit, period, &days_ago(0)))
-        }
-        None => None,
+    // tope y plan miran todo el gasto, sin los filtros --since/--project
+    let today = days_ago(0);
+    let cap_b = cfg.cap_banner(&sessions, &today);
+    let plan_b = cfg.plan_banner(&sessions, &today);
+    let banner = match cfg.mode {
+        Mode::Info => None,
+        Mode::Cap => cap_b.clone(),
+        Mode::Plan => plan_b.clone(),
     };
     let sessions = filter(sessions, since.as_deref(), args.project.as_deref());
     let note = match (&prices.source, prices.age_secs()) {
@@ -901,7 +1034,9 @@ fn main() -> Result<()> {
     };
 
     if args.check_budget {
-        let b = bstatus.as_ref().expect("clap exige --budget");
+        let b = cap_b.as_ref().context(
+            "no hay tope definido: pasá --budget 60 o corré `mcp-peek config set cap.budget 60`",
+        )?;
         out(&format!("{}\n", paint.b(level_rgb(b.level), b.describe())));
         if args.notify && b.level != Level::Ok {
             notify("mcp-peek", &b.describe());
@@ -922,13 +1057,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if args.summary {
-        out(&summary_text(
-            &sessions,
-            &note,
-            args.top,
-            bstatus.as_ref(),
-            paint,
-        ));
+        out(&summary_text(&sessions, &note, top, banner.as_ref(), paint));
         return Ok(());
     }
     if sessions.is_empty() {
@@ -937,7 +1066,9 @@ fn main() -> Result<()> {
             root.display()
         );
     }
-    let app = App::new(sessions, note, bstatus);
+    let mut app = App::new(sessions, note, banner);
+    app.setup(cfg.clone(), cap_b, plan_b);
+    app.set_tab(parse_tab(&cfg.display.default_tab));
     let mut term = ratatui::init();
     let res = run(&mut term, app);
     ratatui::restore();
@@ -947,6 +1078,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod ui_tests {
     use super::*;
+    use mcp_peek::budget::Period;
     use mcp_peek::parse_session;
     use ratatui::{Terminal, backend::TestBackend};
 
@@ -1018,7 +1150,7 @@ mod ui_tests {
 
     #[test]
     fn renders_budget_bar_with_alert() {
-        let b = budget::status(&sample(), 5.0, Period::Month, "2026-12-15");
+        let b = mcp_peek::budget::status(&sample(), 5.0, Period::Month, "2026-12-15").banner();
         assert_eq!(b.level, Level::Over);
         let mut app = App::new(sample(), "x".into(), Some(b));
         let s = render(&mut app);
@@ -1062,5 +1194,36 @@ mod ui_tests {
         assert!(paint_for("never").is_ok_and(|p| !p.0));
         assert!(paint_for("always").is_ok_and(|p| p.0));
         assert!(paint_for("rojo").is_err());
+    }
+
+    #[test]
+    fn mode_cycle_swaps_banner_without_touching_disk() {
+        let v = sample();
+        let cfg = Config {
+            mode: Mode::Info,
+            cap: mcp_peek::config::CapCfg {
+                budget: Some(5.0),
+                ..Default::default()
+            },
+            plan: mcp_peek::config::PlanCfg {
+                monthly_price: Some(2.0),
+            },
+            ..Default::default()
+        };
+        let today = "2026-12-15";
+        let (cap, plan) = (cfg.cap_banner(&v, today), cfg.plan_banner(&v, today));
+        let mut app = App::new(v, "x".into(), None);
+        app.setup(cfg, cap, plan);
+        assert!(app.budget.is_none() && app.mode == Mode::Info);
+        app.next_mode();
+        assert_eq!(app.mode, Mode::Cap);
+        assert!(render(&mut app).contains("presupuesto mes"));
+        app.next_mode();
+        assert_eq!(app.mode, Mode::Plan);
+        let s = render(&mut app);
+        println!("{s}");
+        assert!(s.contains("plan:") && s.contains("m modo:plan"));
+        app.next_mode();
+        assert!(app.budget.is_none() && !render(&mut app).contains("plan:"));
     }
 }

@@ -149,11 +149,16 @@ impl PriceTable {
     /// Caché si está fresca; si no, intenta refrescar (si `offline` es falso)
     /// y ante cualquier falla cae a la caché vieja o a la tabla built-in.
     pub fn load(offline: bool) -> Self {
+        Self::load_with(offline, MAX_AGE_SECS)
+    }
+
+    /// Igual que [`PriceTable::load`] con un máximo de antigüedad propio (en segundos).
+    pub fn load_with(offline: bool, max_age_secs: u64) -> Self {
         let cached = Self::from_cache();
         let fresh = cached
             .as_ref()
             .and_then(|t| t.age_secs())
-            .is_some_and(|a| a < MAX_AGE_SECS);
+            .is_some_and(|a| a < max_age_secs);
         if fresh || offline {
             return cached.unwrap_or_else(Self::builtin);
         }

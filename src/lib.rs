@@ -2,6 +2,7 @@
 //! resume tokens, herramientas y costo estimado por sesión.
 
 pub mod budget;
+pub mod config;
 pub mod export;
 pub mod mcp;
 pub mod pricing;
