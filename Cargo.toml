@@ -1,0 +1,28 @@
+[package]
+name = "mcp-peek"
+version = "0.1.0"
+edition = "2024"
+description = "TUI y librería para ver cuántos tokens, herramientas y costo estimado gastan tus sesiones de Claude Code"
+license = "MIT"
+repository = "https://github.com/polblancoo/mcp-peek"
+readme = "README.md"
+keywords = ["claude", "tui", "tokens", "ratatui", "llm"]
+categories = ["command-line-utilities", "development-tools"]
+
+[lib]
+name = "mcp_peek"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mcp-peek"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+ratatui = "0.30"
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
