@@ -31,6 +31,13 @@ mcp-peek --dir RUTA            # otra carpeta de logs
 
 Los filtros se combinan con todo lo demás (TUI, `--summary` y `--export`).
 
+### Colores
+
+`--summary`, `--prices` y `--check-budget` salen con colores (la misma paleta del
+TUI) cuando van a una terminal. Se apagan solos si la salida va a un pipe o a un
+archivo, si existe la variable `NO_COLOR` o con `--color never`; `--color always`
+los fuerza (por ejemplo para `less -R`). Los exports (`--export`) nunca llevan color.
+
 ### Presupuesto y alertas
 
 ```sh

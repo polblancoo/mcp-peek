@@ -59,6 +59,9 @@ struct Args {
     /// Con --check-budget: además manda una notificación de escritorio si hay alerta
     #[arg(long, requires = "check_budget")]
     notify: bool,
+    /// Colores en la salida de texto: auto (por defecto), always o never. Los exports nunca llevan color
+    #[arg(long, default_value = "auto")]
+    color: String,
     /// Filas por sección en --summary
     #[arg(long, default_value_t = 10)]
     top: usize,
@@ -613,93 +616,202 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> Result<()> {
     Ok(())
 }
 
-fn print_summary(sessions: &[Session], note: &str, top: usize, budget: Option<&Budget>) {
-    let sum = mcp_peek::summarize(sessions);
-    let u = &sum.usage;
-    println!("RESUMEN  ({note})");
-    if let Some(b) = budget {
-        println!("{}", b.describe());
-    }
-    println!(
-        "{} sesiones · {} mensajes · {} tokens · costo estimado ${:.2}",
-        sum.sessions,
-        sum.messages,
-        human(u.total()),
-        sum.cost
-    );
-    println!(
-        "tokens: in {} · out {} · cache-read {} · cache-write {}\n",
-        human(u.input),
-        human(u.output),
-        human(u.cache_read),
-        human(u.cache_write)
-    );
-    let group = |title: &str, v: &[Group]| {
-        println!("{title}");
-        for g in v.iter().take(top) {
-            println!(
-                "  {:<30} {:>3} ses {:>8} tok  ${:>8.2}",
-                g.name,
-                g.sessions,
-                human(g.usage.total()),
-                g.cost
-            );
+type Rgb = (u8, u8, u8);
+const A_BLUE: Rgb = (122, 162, 247);
+const A_CYAN: Rgb = (125, 207, 255);
+const A_PURPLE: Rgb = (187, 154, 247);
+const A_GREEN: Rgb = (158, 206, 106);
+const A_YELLOW: Rgb = (224, 175, 104);
+const A_RED: Rgb = (247, 118, 142);
+const A_DIM: Rgb = (86, 95, 137);
+
+/// Colorea texto con ANSI truecolor; apagado, devuelve el texto tal cual.
+#[derive(Clone, Copy)]
+struct Paint(bool);
+
+impl Paint {
+    fn c(self, rgb: Rgb, s: impl std::fmt::Display) -> String {
+        if self.0 {
+            format!("\x1b[38;2;{};{};{}m{s}\x1b[0m", rgb.0, rgb.1, rgb.2)
+        } else {
+            s.to_string()
         }
-        println!();
-    };
-    group("POR PROYECTO", &sum.by_project);
-    group("POR MODELO", &sum.by_model);
-    println!("HERRAMIENTAS MÁS USADAS");
-    for (t, n) in sum.tools.iter().take(top) {
-        println!("  {t:<30} {n:>6}");
     }
-    println!("\nÚLTIMAS SESIONES");
-    for s in sessions.iter().take(top) {
-        println!(
-            "  {}  {:<22} {:>5} msgs {:>8} tok {:>4} tools  ${:.2}",
-            short_date(&s.ended),
-            s.project,
-            s.messages,
-            human(s.usage.total()),
-            s.tool_calls(),
-            s.cost
-        );
+    fn b(self, rgb: Rgb, s: impl std::fmt::Display) -> String {
+        if self.0 {
+            format!("\x1b[1;38;2;{};{};{}m{s}\x1b[0m", rgb.0, rgb.1, rgb.2)
+        } else {
+            s.to_string()
+        }
     }
 }
 
-fn print_prices(t: &PriceTable) {
-    match (&t.source, t.age_secs()) {
-        (Source::Cached(_), Some(a)) => {
-            println!(
-                "fuente: caché de LiteLLM, hace {} d ({} modelos)",
-                a / 86400,
-                t.len()
-            )
-        }
-        _ => println!(
-            "fuente: tabla built-in por familia (corré --update-prices para bajar los reales)"
-        ),
+fn cost_rgb(c: f64) -> Rgb {
+    if c < 1.0 {
+        A_GREEN
+    } else if c < 10.0 {
+        A_YELLOW
+    } else {
+        A_RED
     }
-    println!("USD por millón de tokens\n");
-    println!(
-        "{:<36} {:>8} {:>8} {:>11} {:>12}",
-        "modelo", "input", "output", "cache-read", "cache-write"
+}
+
+fn level_rgb(l: Level) -> Rgb {
+    match l {
+        Level::Ok => A_GREEN,
+        Level::Warn => A_YELLOW,
+        Level::Over => A_RED,
+    }
+}
+
+/// `auto` colorea solo si stdout es una terminal, no hay NO_COLOR y TERM no es dumb.
+fn paint_for(mode: &str) -> Result<Paint> {
+    use std::io::IsTerminal;
+    Ok(Paint(match mode {
+        "always" => true,
+        "never" => false,
+        "auto" => {
+            std::io::stdout().is_terminal()
+                && std::env::var_os("NO_COLOR").is_none()
+                && std::env::var("TERM").map_or(true, |t| t != "dumb")
+        }
+        _ => bail!("--color espera auto, always o never"),
+    }))
+}
+
+/// Escribe a stdout sin entrar en pánico si cortan el pipe (`| head`).
+fn out(s: &str) {
+    use std::io::Write;
+    let _ = std::io::stdout().write_all(s.as_bytes());
+}
+
+fn summary_text(
+    sessions: &[Session],
+    note: &str,
+    top: usize,
+    budget: Option<&Budget>,
+    p: Paint,
+) -> String {
+    use std::fmt::Write as _;
+    let sum = mcp_peek::summarize(sessions);
+    let u = &sum.usage;
+    let mut o = String::new();
+    let _ = writeln!(
+        o,
+        "{}  {}",
+        p.b(A_CYAN, "RESUMEN"),
+        p.c(A_DIM, format!("({note})"))
     );
-    let row = |name: &str, p: mcp_peek::Price| {
-        println!(
-            "{name:<36} {:>8.2} {:>8.2} {:>11.2} {:>12.2}",
-            p.input, p.output, p.cache_read, p.cache_write
+    if let Some(b) = budget {
+        let _ = writeln!(o, "{}", p.b(level_rgb(b.level), b.describe()));
+    }
+    let _ = writeln!(
+        o,
+        "{} sesiones · {} mensajes · {} tokens · costo estimado {}",
+        p.c(A_CYAN, sum.sessions),
+        sum.messages,
+        p.c(A_PURPLE, human(u.total())),
+        p.b(A_YELLOW, format!("${:.2}", sum.cost))
+    );
+    let _ = writeln!(
+        o,
+        "tokens: in {} · out {} · cache-read {} · cache-write {}\n",
+        p.c(A_BLUE, human(u.input)),
+        p.c(A_GREEN, human(u.output)),
+        p.c(A_PURPLE, human(u.cache_read)),
+        p.c(A_YELLOW, human(u.cache_write))
+    );
+    let group = |o: &mut String, title: &str, v: &[Group]| {
+        let _ = writeln!(o, "{}", p.b(A_BLUE, title));
+        let mx = v.first().map_or(0.0, |g| g.cost);
+        for g in v.iter().take(top) {
+            let _ = writeln!(
+                o,
+                "  {} {} {} {} {}",
+                format_args!("{:<30}", g.name),
+                p.c(A_DIM, format!("{:>3} ses", g.sessions)),
+                p.c(A_PURPLE, format!("{:>8} tok", human(g.usage.total()))),
+                p.c(cost_rgb(g.cost), format!("${:>8.2}", g.cost)),
+                p.c(cost_rgb(g.cost), bar(g.cost, mx, 12))
+            );
+        }
+        o.push('\n');
+    };
+    group(&mut o, "POR PROYECTO", &sum.by_project);
+    group(&mut o, "POR MODELO", &sum.by_model);
+    let _ = writeln!(o, "{}", p.b(A_BLUE, "HERRAMIENTAS MÁS USADAS"));
+    let mx = sum.tools.first().map_or(0, |t| t.1) as f64;
+    for (t, n) in sum.tools.iter().take(top) {
+        let _ = writeln!(
+            o,
+            "  {} {} {}",
+            format_args!("{t:<30}"),
+            p.c(A_YELLOW, format!("{n:>6}")),
+            p.c(A_BLUE, bar(*n as f64, mx, 12))
+        );
+    }
+    let _ = writeln!(o, "\n{}", p.b(A_BLUE, "ÚLTIMAS SESIONES"));
+    for s in sessions.iter().take(top) {
+        let _ = writeln!(
+            o,
+            "  {}  {} {} {} {} {}",
+            p.c(A_DIM, short_date(&s.ended)),
+            format_args!("{:<22}", s.project),
+            format_args!("{:>5} msgs", s.messages),
+            p.c(A_PURPLE, format!("{:>8} tok", human(s.usage.total()))),
+            format_args!("{:>4} tools", s.tool_calls()),
+            p.c(cost_rgb(s.cost), format!("${:.2}", s.cost))
+        );
+    }
+    o
+}
+
+fn prices_text(t: &PriceTable, p: Paint) -> String {
+    use std::fmt::Write as _;
+    let mut o = String::new();
+    let src = match (&t.source, t.age_secs()) {
+        (Source::Cached(_), Some(a)) => format!(
+            "fuente: caché de LiteLLM, hace {} d ({} modelos)",
+            a / 86400,
+            t.len()
+        ),
+        _ => "fuente: tabla built-in por familia (corré --update-prices para bajar los reales)"
+            .to_string(),
+    };
+    let _ = writeln!(o, "{}", p.c(A_DIM, src));
+    let _ = writeln!(o, "{}\n", p.c(A_DIM, "USD por millón de tokens"));
+    let _ = writeln!(
+        o,
+        "{}",
+        p.b(
+            A_CYAN,
+            format!(
+                "{:<36} {:>8} {:>8} {:>11} {:>12}",
+                "modelo", "input", "output", "cache-read", "cache-write"
+            )
         )
+    );
+    let mut row = |name: &str, pr: mcp_peek::Price| {
+        let _ = writeln!(
+            o,
+            "{} {} {} {} {}",
+            format_args!("{name:<36}"),
+            p.c(A_BLUE, format!("{:>8.2}", pr.input)),
+            p.c(A_GREEN, format!("{:>8.2}", pr.output)),
+            p.c(A_PURPLE, format!("{:>11.2}", pr.cache_read)),
+            p.c(A_YELLOW, format!("{:>12.2}", pr.cache_write))
+        );
     };
     if t.is_empty() {
         for f in ["opus", "sonnet", "haiku"] {
             row(f, mcp_peek::Price::for_model(f));
         }
     } else {
-        for (name, p) in t.models() {
-            row(name, p);
+        for (name, pr) in t.models() {
+            row(name, pr);
         }
     }
+    o
 }
 
 /// Notificación de escritorio, si el sistema tiene con qué (notify-send / osascript).
@@ -722,6 +834,7 @@ fn notify(title: &str, body: &str) {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    let paint = paint_for(&args.color)?;
     let root = args
         .dir
         .or_else(default_root)
@@ -737,7 +850,7 @@ fn main() -> Result<()> {
     }
     let prices = PriceTable::load(args.offline);
     if args.prices {
-        print_prices(&prices);
+        out(&prices_text(&prices, paint));
         return Ok(());
     }
     let since = match &args.since {
@@ -766,7 +879,7 @@ fn main() -> Result<()> {
 
     if args.check_budget {
         let b = bstatus.as_ref().expect("clap exige --budget");
-        println!("{}", b.describe());
+        out(&format!("{}\n", paint.b(level_rgb(b.level), b.describe())));
         if args.notify && b.level != Level::Ok {
             notify("mcp-peek", &b.describe());
         }
@@ -781,12 +894,18 @@ fn main() -> Result<()> {
                 std::fs::write(p, text).with_context(|| format!("escribiendo {}", p.display()))?;
                 eprintln!("exportadas {} sesiones a {}", sessions.len(), p.display());
             }
-            None => print!("{text}"),
+            None => out(&text),
         }
         return Ok(());
     }
     if args.summary {
-        print_summary(&sessions, &note, args.top, bstatus.as_ref());
+        out(&summary_text(
+            &sessions,
+            &note,
+            args.top,
+            bstatus.as_ref(),
+            paint,
+        ));
         return Ok(());
     }
     if sessions.is_empty() {
@@ -884,5 +1003,41 @@ mod ui_tests {
         assert!(
             s.contains("presupuesto mes") && s.contains("EXCEDIDO") && s.contains("proyección")
         );
+    }
+
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::new();
+        let mut it = s.chars();
+        while let Some(c) = it.next() {
+            if c == '\x1b' {
+                for n in it.by_ref() {
+                    if n == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn colored_output_has_same_text_as_plain() {
+        let sessions = sample();
+        let plain = summary_text(&sessions, "n", 5, None, Paint(false));
+        let color = summary_text(&sessions, "n", 5, None, Paint(true));
+        assert!(!plain.contains('\x1b'));
+        assert!(color.contains("\x1b[38;2;") && color.contains("\x1b[1;38;2;"));
+        assert_eq!(strip_ansi(&color), plain);
+        let t = PriceTable::builtin();
+        assert_eq!(
+            strip_ansi(&prices_text(&t, Paint(true))),
+            prices_text(&t, Paint(false))
+        );
+        assert!(plain.contains("POR PROYECTO") && plain.contains("tubetui"));
+        assert!(paint_for("never").is_ok_and(|p| !p.0));
+        assert!(paint_for("always").is_ok_and(|p| p.0));
+        assert!(paint_for("rojo").is_err());
     }
 }
