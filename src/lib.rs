@@ -6,6 +6,7 @@ pub mod config;
 pub mod export;
 pub mod mcp;
 pub mod pricing;
+pub mod windows;
 
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -39,6 +40,45 @@ impl Usage {
     }
 }
 
+/// Un mensaje del asistente con su hora, tokens y costo (para medir ventanas de tiempo).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Event {
+    /// Segundos desde epoch (UTC); 0 si el log no traía hora válida.
+    pub ts: u64,
+    pub usage: Usage,
+    pub cost: f64,
+}
+
+/// `YYYY-MM-DDTHH:MM:SS[.fff]Z` → segundos desde epoch.
+pub fn parse_ts(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if s.len() < 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let n = |a: usize, z: usize| s.get(a..z)?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, se) = (
+        n(0, 4)?,
+        n(5, 7)?,
+        n(8, 10)?,
+        n(11, 13)?,
+        n(14, 16)?,
+        n(17, 19)?,
+    );
+    u64::try_from(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se).ok()
+}
+
+struct MsgAcc {
+    ts: u64,
+    model: String,
+    usage: Usage,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Session {
     pub id: String,
@@ -51,6 +91,8 @@ pub struct Session {
     pub usage: Usage,
     pub tools: BTreeMap<String, u32>,
     pub cost: f64,
+    /// Un evento por mensaje, ordenado por hora.
+    pub timeline: Vec<Event>,
 }
 
 impl Session {
@@ -82,7 +124,7 @@ pub fn parse_session_with(
     };
     // Claude Code escribe una línea por bloque: el mismo message.id se repite,
     // así que nos quedamos con el máximo por mensaje.
-    let mut per_msg: HashMap<String, Usage> = HashMap::new();
+    let mut per_msg: HashMap<String, MsgAcc> = HashMap::new();
     let mut models: HashMap<String, u32> = HashMap::new();
     let mut seen_tools: HashSet<String> = HashSet::new();
     let mut got_cwd = false;
@@ -124,7 +166,28 @@ pub fn parse_session_with(
                 cache_read: u(us, "cache_read_input_tokens"),
                 cache_write: u(us, "cache_creation_input_tokens"),
             };
-            per_msg.entry(mid.to_string()).or_default().max_with(&cur);
+            let ts = v
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .and_then(parse_ts)
+                .unwrap_or(0);
+            let model = msg
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|m| !m.starts_with('<'))
+                .unwrap_or("");
+            let acc = per_msg.entry(mid.to_string()).or_insert_with(|| MsgAcc {
+                ts,
+                model: model.to_string(),
+                usage: Usage::default(),
+            });
+            if ts > 0 && (acc.ts == 0 || ts < acc.ts) {
+                acc.ts = ts;
+            }
+            if acc.model.is_empty() {
+                acc.model = model.to_string();
+            }
+            acc.usage.max_with(&cur);
         }
         if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
             for b in blocks {
@@ -139,15 +202,28 @@ pub fn parse_session_with(
         }
     }
     s.messages = per_msg.len() as u32;
-    for us in per_msg.values() {
-        s.usage.add(us);
-    }
     s.model = models
         .into_iter()
         .max_by_key(|(_, n)| *n)
         .map(|(m, _)| m)
         .unwrap_or_default();
-    s.cost = prices.price(&s.model).cost(&s.usage);
+    // cada mensaje se cobra con su propio modelo (o el dominante si el log no lo trae)
+    for m in per_msg.into_values() {
+        let model = if m.model.is_empty() {
+            &s.model
+        } else {
+            &m.model
+        };
+        let cost = prices.price(model).cost(&m.usage);
+        s.usage.add(&m.usage);
+        s.cost += cost;
+        s.timeline.push(Event {
+            ts: m.ts,
+            usage: m.usage,
+            cost,
+        });
+    }
+    s.timeline.sort_by_key(|e| e.ts);
     s
 }
 

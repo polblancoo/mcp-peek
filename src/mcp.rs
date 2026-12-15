@@ -6,6 +6,7 @@
 
 use crate::budget::{self, Period};
 use crate::export::{self, Format};
+use crate::windows;
 use crate::{PriceTable, Session, days_ago, filter, parse_since, scan_with};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
@@ -65,6 +66,12 @@ fn tools() -> Value {
                 "budget": {"type": "number", "exclusiveMinimum": 0, "description": "Budget in USD. Defaults to the MCP_PEEK_BUDGET environment variable."},
                 "period": {"type": "string", "enum": ["day", "week", "month"], "description": "Default: month."}
             }, "required": []},
+            "annotations": ro
+        },
+        {
+            "name": "usage_windows",
+            "description": "Recent usage by time window (last 5 h, 24 h, 7 d, 30 d) at API-equivalent prices, plus your own busiest 5-hour stretch in the last 30 days and cost per 5-hour bucket for the last 7 days. A reference for pacing only: real plan limits are NOT in the local logs (use /usage in Claude Code).",
+            "inputSchema": with_filters(json!({}), vec![]),
             "annotations": ro
         },
         {
@@ -175,6 +182,34 @@ fn call(ctx: &Ctx, name: &str, a: &Value) -> Result<Value, RpcErr> {
                     "summary": st.describe(),
                 })).unwrap_or_default())
             }
+            "usage_windows" => {
+                let s = load(ctx, a)?;
+                let now = windows::now_secs();
+                let w = |label: &str, secs: u64| {
+                    let x = windows::window(&s, now, secs);
+                    json!({
+                        "window": label, "seconds": secs, "messages": x.messages,
+                        "tokens": x.usage.total(), "input": x.usage.input, "output": x.usage.output,
+                        "cache_read": x.usage.cache_read, "cache_write": x.usage.cache_write,
+                        "cost_usd": x.cost,
+                    })
+                };
+                let peak = windows::peak(&s, now, windows::MONTH, windows::FIVE_HOURS).map(|p| {
+                    json!({
+                        "cost_usd": p.window.cost, "tokens": p.window.usage.total(),
+                        "messages": p.window.messages, "started": windows::ago(now, p.start),
+                    })
+                });
+                Ok(serde_json::to_string_pretty(&json!({
+                    "note": "API-equivalent cost. Plan limits are not in local logs; check /usage in Claude Code.",
+                    "windows": [
+                        w("last_5h", windows::FIVE_HOURS), w("last_24h", windows::DAY),
+                        w("last_7d", windows::WEEK), w("last_30d", windows::MONTH),
+                    ],
+                    "peak_5h_last_30d": peak,
+                    "cost_per_5h_bucket_last_7d": windows::buckets(&s, now, windows::FIVE_HOURS, 34),
+                })).unwrap_or_default())
+            }
             "prices" => {
                 let models: Vec<Value> = ctx
                     .prices
@@ -206,6 +241,7 @@ fn call(ctx: &Ctx, name: &str, a: &Value) -> Result<Value, RpcErr> {
         "usage_summary",
         "list_sessions",
         "budget_status",
+        "usage_windows",
         "prices",
         "export",
     ]
@@ -358,6 +394,7 @@ mod tests {
                 "usage_summary",
                 "list_sessions",
                 "budget_status",
+                "usage_windows",
                 "prices",
                 "export"
             ]
@@ -416,6 +453,22 @@ mod tests {
         assert!(t.contains("built-in"));
         let (t, e) = call_text(&c, "usage_summary", json!({"project": "otro"}));
         assert!(!e && serde_json::from_str::<Value>(&t).unwrap()["sessions"] == 0);
+    }
+
+    #[test]
+    fn usage_windows_tool_reports_windows_and_disclaimer() {
+        let (_d, c) = ctx();
+        let (t, e) = call_text(&c, "usage_windows", json!({}));
+        assert!(!e);
+        let v: Value = serde_json::from_str(&t).unwrap();
+        assert_eq!(v["windows"].as_array().unwrap().len(), 4);
+        assert_eq!(v["windows"][0]["window"], "last_5h");
+        assert_eq!(
+            v["cost_per_5h_bucket_last_7d"].as_array().unwrap().len(),
+            34
+        );
+        assert!(v["note"].as_str().unwrap().contains("/usage"));
+        assert!(v["peak_5h_last_30d"].is_null(), "el log de prueba es viejo");
     }
 
     #[test]

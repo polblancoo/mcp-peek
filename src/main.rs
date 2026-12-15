@@ -4,6 +4,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use mcp_peek::budget::{Banner as Budget, Level};
 use mcp_peek::config::{self, Config, Mode};
 use mcp_peek::export::Format;
+use mcp_peek::windows::{self as win, Peak, Window};
 use mcp_peek::{
     Group, PriceTable, Session, Summary, daily, days_ago, default_root, filter, human, parse_since,
     pricing::Source, scan_with, summarize,
@@ -127,13 +128,15 @@ enum Tab {
     Projects,
     Models,
     Tools,
+    Windows,
 }
 
-const TABS: [(&str, Tab); 4] = [
+const TABS: [(&str, Tab); 5] = [
     ("Sesiones", Tab::Sessions),
     ("Proyectos", Tab::Projects),
     ("Modelos", Tab::Models),
     ("Herramientas", Tab::Tools),
+    ("Ventanas", Tab::Windows),
 ];
 
 struct App {
@@ -147,6 +150,8 @@ struct App {
     view: Vec<Session>,
     sum: Summary,
     daily: Vec<Group>,
+    windows: Vec<(&'static str, Window)>,
+    peak: Option<Peak>,
     state: TableState,
     sort: SortBy,
     tab: Tab,
@@ -169,6 +174,8 @@ impl App {
             view: vec![],
             sum: Summary::default(),
             daily: vec![],
+            windows: vec![],
+            peak: None,
             state: TableState::default(),
             sort: SortBy::Date,
             tab: Tab::Sessions,
@@ -199,6 +206,14 @@ impl App {
         }
         self.sum = summarize(&self.view);
         self.daily = daily(&self.view);
+        let now = win::now_secs();
+        self.windows = vec![
+            ("Últimas 5 h", win::window(&self.view, now, win::FIVE_HOURS)),
+            ("Últimas 24 h", win::window(&self.view, now, win::DAY)),
+            ("Últimos 7 días", win::window(&self.view, now, win::WEEK)),
+            ("Últimos 30 días", win::window(&self.view, now, win::MONTH)),
+        ];
+        self.peak = win::peak(&self.view, now, win::MONTH, win::FIVE_HOURS);
         let n = self.rows_len();
         let i = self.state.selected().unwrap_or(0).min(n.saturating_sub(1));
         self.state.select((n > 0).then_some(i));
@@ -210,6 +225,7 @@ impl App {
             Tab::Projects => self.sum.by_project.len(),
             Tab::Models => self.sum.by_model.len(),
             Tab::Tools => self.sum.tools.len(),
+            Tab::Windows => self.windows.len(),
         }
     }
 
@@ -397,6 +413,46 @@ fn main_table(app: &App) -> (Table<'static>, String) {
                 " herramientas ".to_string(),
             )
         }
+        Tab::Windows => {
+            let mx = app
+                .windows
+                .iter()
+                .map(|(_, w)| w.cost)
+                .fold(0.0_f64, f64::max);
+            let rows = app
+                .windows
+                .iter()
+                .map(|(name, w)| {
+                    Row::new(vec![
+                        Cell::from(*name).style(Style::new().fg(FG)),
+                        Cell::from(w.messages.to_string()),
+                        Cell::from(human(w.usage.total())).style(Style::new().fg(PURPLE)),
+                        cost_cell(w.cost),
+                        Cell::from(bar(w.cost, mx, 16)).style(Style::new().fg(cost_color(w.cost))),
+                    ])
+                })
+                .collect();
+            let title = match &app.peak {
+                Some(p) => format!(
+                    " ventanas · pico de 5 h: ${:.2} ({}) ",
+                    p.window.cost,
+                    win::ago(win::now_secs(), p.start)
+                ),
+                None => " ventanas ".to_string(),
+            };
+            (
+                rows,
+                vec![
+                    Constraint::Min(18),
+                    Constraint::Length(7),
+                    Constraint::Length(10),
+                    Constraint::Length(10),
+                    Constraint::Length(17),
+                ],
+                vec!["Período", "Msgs", "Tokens", "Costo~", ""],
+                title,
+            )
+        }
     };
     let table = Table::new(rows, widths)
         .header(Row::new(head).style(header_style()))
@@ -411,7 +467,50 @@ fn main_table(app: &App) -> (Table<'static>, String) {
     (table, title)
 }
 
+/// Panel de detalle de la pestaña Ventanas: uso reciente frente a tu propio pico.
+fn windows_detail(app: &App) -> Vec<Line<'static>> {
+    let now5 = app.windows.first().map_or(0.0, |(_, w)| w.cost);
+    let mut l = vec![Line::from(Span::styled(
+        "uso reciente vs tu propio pico",
+        Style::new().fg(CYAN),
+    ))];
+    match &app.peak {
+        Some(p) if p.window.cost > 0.0 => {
+            l.push(Line::from(Span::styled(
+                format!(
+                    "últimas 5 h: ${now5:.2}  ·  pico de 5 h: ${:.2}",
+                    p.window.cost
+                ),
+                Style::new().fg(FG),
+            )));
+            l.push(Line::from(vec![
+                Span::styled(bar(now5, p.window.cost, 24), Style::new().fg(BLUE)),
+                Span::styled(
+                    format!(" {:.0}% de tu pico", now5 / p.window.cost * 100.0),
+                    Style::new().fg(DIM),
+                ),
+            ]));
+        }
+        _ => l.push(Line::from(Span::styled(
+            "sin actividad en los últimos 30 días",
+            Style::new().fg(DIM),
+        ))),
+    }
+    l.push(Line::from(Span::styled(
+        "referencia: tu límite real no está en los logs.",
+        Style::new().fg(DIM),
+    )));
+    l.push(Line::from(Span::styled(
+        "Mirá /usage dentro de Claude Code.",
+        Style::new().fg(DIM),
+    )));
+    l
+}
+
 fn detail_lines(app: &App) -> Vec<Line<'static>> {
+    if app.tab == Tab::Windows {
+        return windows_detail(app);
+    }
     let u = match (app.tab, app.state.selected().and_then(|i| app.view.get(i))) {
         (Tab::Sessions, Some(s)) => &s.usage,
         _ => &app.sum.usage,
@@ -602,7 +701,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     } else {
         Line::from(Span::styled(
             format!(
-                "tab/1-4 vista · j/k mover · s orden · / filtrar · m modo:{} · e csv · E json · M md · q salir · {}",
+                "tab/1-5 vista · j/k mover · s orden · / filtrar · m modo:{} · e csv · E json · M md · q salir · {}",
                 app.mode.name(),
                 app.note
             ),
@@ -655,6 +754,7 @@ fn run(term: &mut DefaultTerminal, mut app: App) -> Result<()> {
             KeyCode::Char('2') => app.set_tab(Tab::Projects),
             KeyCode::Char('3') => app.set_tab(Tab::Models),
             KeyCode::Char('4') => app.set_tab(Tab::Tools),
+            KeyCode::Char('5') => app.set_tab(Tab::Windows),
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
                 let i = TABS.iter().position(|(_, t)| *t == app.tab).unwrap_or(0);
                 app.set_tab(TABS[(i + 1) % TABS.len()].1);
@@ -792,6 +892,52 @@ fn summary_text(
         p.c(A_GREEN, human(u.output)),
         p.c(A_PURPLE, human(u.cache_read)),
         p.c(A_YELLOW, human(u.cache_write))
+    );
+    let now = win::now_secs();
+    let pk = win::peak(sessions, now, win::MONTH, win::FIVE_HOURS);
+    let _ = writeln!(o, "{}", p.b(A_BLUE, "VENTANAS (a precio API)"));
+    for (name, secs) in [
+        ("últimas 5 h", win::FIVE_HOURS),
+        ("últimas 24 h", win::DAY),
+        ("últimos 7 días", win::WEEK),
+    ] {
+        let w = win::window(sessions, now, secs);
+        let rel = match (&pk, secs == win::FIVE_HOURS) {
+            (Some(k), true) if k.window.cost > 0.0 => {
+                format!("  {:.0}% de tu pico de 5 h", w.cost / k.window.cost * 100.0)
+            }
+            _ => String::new(),
+        };
+        let _ = writeln!(
+            o,
+            "  {} {} {}{}",
+            format_args!("{name:<16}"),
+            p.c(A_PURPLE, format!("{:>8} tok", human(w.usage.total()))),
+            p.c(cost_rgb(w.cost), format!("${:>8.2}", w.cost)),
+            p.c(A_DIM, rel)
+        );
+    }
+    if let Some(k) = pk {
+        let _ = writeln!(
+            o,
+            "  {}",
+            p.c(
+                A_DIM,
+                format!(
+                    "pico de 5 h (30 días): ${:.2}, {}",
+                    k.window.cost,
+                    win::ago(now, k.start)
+                )
+            )
+        );
+    }
+    let _ = writeln!(
+        o,
+        "  {}\n",
+        p.c(
+            A_DIM,
+            "referencia: tu límite real no está en los logs; mirá /usage en Claude Code"
+        )
     );
     let group = |o: &mut String, title: &str, v: &[Group]| {
         let _ = writeln!(o, "{}", p.b(A_BLUE, title));
@@ -935,6 +1081,18 @@ fn run_config(action: Option<ConfigCmd>, mut cfg: Config) -> Result<()> {
             );
             println!(
                 "cambiar: mcp-peek config set <clave> <valor>   ej: mcp-peek config set mode cap"
+            );
+            println!(
+                "\n¿pagás un abono fijo (Pro/Max)? Usá el modo plan: el costo es lo que el mismo uso habría"
+            );
+            println!(
+                "costado a precio de API, no un crédito; no hay un tope en dólares que puedas \"pasar\"."
+            );
+            println!(
+                "  mcp-peek config set mode plan && mcp-peek config set plan.monthly_price <lo que pagás>"
+            );
+            println!(
+                "Tus límites reales de uso (ventanas por horas y por semana) se ven con /usage en Claude Code."
             );
             if let Some(h) = cfg.missing_hint() {
                 println!("\n⚠ {h}");
@@ -1141,6 +1299,10 @@ mod ui_tests {
         assert!(render(&mut app).contains("claude-opus-5-5"));
         app.set_tab(Tab::Tools);
         assert!(render(&mut app).contains("Herramienta"));
+        app.set_tab(Tab::Windows);
+        let w = render(&mut app);
+        println!("{w}");
+        assert!(w.contains("Últimas 5 h") && w.contains("Últimos 30 días") && w.contains("/usage"));
         app.set_tab(Tab::Sessions);
         app.filter = "tube".into();
         app.apply();

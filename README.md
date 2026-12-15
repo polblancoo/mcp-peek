@@ -5,8 +5,8 @@ tokens (entrada, salida, caché), herramientas usadas y costo estimado, leyendo
 los logs locales. No manda nada a ningún lado.
 
 Una UI con colores (Tokyo Night), tarjetas con totales y % de caché, barras de
-costo por fila, un sparkline del costo diario y cuatro vistas: **Sesiones**,
-**Proyectos**, **Modelos** y **Herramientas**.
+costo por fila, un sparkline del costo diario y cinco vistas: **Sesiones**,
+**Proyectos**, **Modelos**, **Herramientas** y **Ventanas**.
 
 ## Instalación
 
@@ -37,6 +37,25 @@ Los filtros se combinan con todo lo demás (TUI, `--summary` y `--export`).
 TUI) cuando van a una terminal. Se apagan solos si la salida va a un pipe o a un
 archivo, si existe la variable `NO_COLOR` o con `--color never`; `--color always`
 los fuerza (por ejemplo para `less -R`). Los exports (`--export`) nunca llevan color.
+
+### Uso por ventanas de tiempo
+
+Los planes con abono limitan el uso por **ventanas** (de unas horas y semanales), no en
+dólares. `mcp-peek` no puede conocer tu límite (no está en los logs locales: eso se ve
+con `/usage` en Claude Code), pero sí te muestra **cuánto usaste hace poco y cómo se
+compara con tu propio pico**:
+
+```
+VENTANAS (a precio API)
+  últimas 5 h         32.4M tok $    6.49  57% de tu pico de 5 h
+  últimas 24 h        54.6M tok $   10.24
+  últimos 7 días     252.2M tok $   50.10
+  pico de 5 h (30 días): $11.45, hace 4 d
+```
+
+Está en `--summary`, en la pestaña **Ventanas** del TUI (tecla `5`) y en la
+herramienta MCP `usage_windows`. Es una referencia para dosificar el uso: el pico es
+lo más que gastaste en un tramo de 5 horas, no un límite.
 
 ### Configuración y modos
 
@@ -74,7 +93,26 @@ Precedencia: **opciones de línea de comandos > variables de entorno > archivo**
 `--budget 60` puntual fuerza el modo `cap` sin tocar tu archivo. El archivo es TOML
 común: podés editarlo a mano, y si tiene una clave mal escrita te avisa en vez de ignorarla.
 
+### ¿Pagás un abono (Pro/Max)? Usá el modo `plan`
+
+El costo que muestra `mcp-peek` es lo que el mismo uso **habría costado a precio de API**.
+Con un abono fijo eso no es un crédito en dólares: tu plan te da un cupo de uso con
+límites que se reinician por ventanas de horas y por semana. Por eso un tope en
+dólares (`cap`) te marcaría "excedido" sin que hayas pagado de más. Lo que corresponde es:
+
+```sh
+mcp-peek config set mode plan
+mcp-peek config set plan.monthly_price 20     # lo que pagás por mes
+```
+
+Te muestra cuántas veces recuperás el precio del plan ("aprovechás 2.8× lo que pagás"),
+con una proyección a fin de mes y sin alertas rojas. Ojo: `mcp-peek` **no sabe cuánto
+cupo te queda**; eso no está en los logs locales. Tus límites reales los ves con
+`/usage` dentro de Claude Code.
+
 ### Presupuesto y alertas
+
+(Pensado para quien **paga por API**: ahí el costo estimado sí es tu gasto real.)
 
 ```sh
 mcp-peek --budget 60                      # barra de presupuesto en el TUI y en --summary
@@ -114,7 +152,7 @@ Dentro del TUI: `e` exporta CSV, `E` JSON y `M` Markdown a
 
 | Tecla | Acción |
 |---|---|
-| `Tab` / `1`-`4` | cambiar de vista |
+| `Tab` / `1`-`5` | cambiar de vista |
 | `j` `k` / flechas, `PgUp` `PgDn`, `g` `G` | moverse |
 | `s` | ordenar sesiones: fecha → costo → tokens |
 | `/` | filtrar por proyecto (`Enter` fija, `Esc` limpia) |
@@ -144,6 +182,7 @@ Para Claude Desktop, en `claude_desktop_config.json`:
 | `usage_summary` | totales y desglose por proyecto, modelo y herramienta (`since`, `project`) |
 | `list_sessions` | sesiones con tokens, tools y costo (`limit`, `sort`, `since`, `project`) |
 | `budget_status` | gasto vs un presupuesto en USD (`budget`, `period`) con proyección |
+| `usage_windows` | uso de las últimas 5 h / 24 h / 7 d / 30 d y tu pico de 5 h (referencia, no el límite del plan) |
 | `prices` | precios por modelo y de dónde salen |
 | `export` | CSV, JSON o Markdown como texto |
 

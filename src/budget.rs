@@ -95,7 +95,7 @@ impl Status {
             .map(|p| format!(" · proyección fin de mes ${p:.2}"))
             .unwrap_or_default();
         format!(
-            "presupuesto {}: ${:.2} / ${:.2} ({:.0}%){estado}{proy}",
+            "presupuesto {} (a precio API): ${:.2} / ${:.2} ({:.0}%){estado}{proy}",
             self.period.label(),
             self.spent,
             self.limit,
