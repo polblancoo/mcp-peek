@@ -77,24 +77,34 @@ fn group_json(g: &Group) -> Value {
     json!({"name": g.name, "sessions": g.sessions, "tokens": usage_json(&g.usage), "cost_usd": g.cost})
 }
 
-pub fn json(sessions: &[Session]) -> String {
+/// Objeto `summary` del JSON exportado (totales, por proyecto, por modelo, herramientas).
+pub fn summary_value(sessions: &[Session]) -> Value {
     let sum: Summary = summarize(sessions);
+    json!({
+        "sessions": sum.sessions,
+        "messages": sum.messages,
+        "tokens": usage_json(&sum.usage),
+        "cost_usd": sum.cost,
+        "by_project": sum.by_project.iter().map(group_json).collect::<Vec<_>>(),
+        "by_model": sum.by_model.iter().map(group_json).collect::<Vec<_>>(),
+        "tools": sum.tools.iter().map(|(n, c)| json!({"name": n, "calls": c})).collect::<Vec<_>>(),
+    })
+}
+
+/// Una sesión como objeto JSON.
+pub fn session_value(s: &Session) -> Value {
+    json!({
+        "id": s.id, "project": s.project, "model": s.model,
+        "started": s.started, "ended": s.ended, "messages": s.messages,
+        "tokens": usage_json(&s.usage), "tools": s.tools, "cost_usd": s.cost,
+    })
+}
+
+pub fn json(sessions: &[Session]) -> String {
     let v = json!({
         "generated_by": concat!("mcp-peek ", env!("CARGO_PKG_VERSION")),
-        "summary": {
-            "sessions": sum.sessions,
-            "messages": sum.messages,
-            "tokens": usage_json(&sum.usage),
-            "cost_usd": sum.cost,
-            "by_project": sum.by_project.iter().map(group_json).collect::<Vec<_>>(),
-            "by_model": sum.by_model.iter().map(group_json).collect::<Vec<_>>(),
-            "tools": sum.tools.iter().map(|(n, c)| json!({"name": n, "calls": c})).collect::<Vec<_>>(),
-        },
-        "sessions": sessions.iter().map(|s| json!({
-            "id": s.id, "project": s.project, "model": s.model,
-            "started": s.started, "ended": s.ended, "messages": s.messages,
-            "tokens": usage_json(&s.usage), "tools": s.tools, "cost_usd": s.cost,
-        })).collect::<Vec<_>>(),
+        "summary": summary_value(sessions),
+        "sessions": sessions.iter().map(session_value).collect::<Vec<_>>(),
     });
     serde_json::to_string_pretty(&v).unwrap_or_default()
 }

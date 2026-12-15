@@ -3,6 +3,7 @@
 
 pub mod budget;
 pub mod export;
+pub mod mcp;
 pub mod pricing;
 
 use serde_json::Value;

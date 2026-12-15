@@ -16,10 +16,22 @@ use ratatui::{
 };
 use std::path::PathBuf;
 
+#[derive(clap::Subcommand)]
+enum Cmd {
+    /// Servidor MCP por stdio (solo lectura) para Claude Code, Claude Desktop y otros clientes MCP
+    Serve {
+        /// Permitir bajar los precios de la red si la caché está vencida (por defecto, offline)
+        #[arg(long)]
+        online: bool,
+    },
+}
+
 /// Mirá cuánto gastan tus sesiones de Claude Code.
 #[derive(Parser)]
 #[command(version, about)]
 struct Args {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
     /// Carpeta con los logs (por defecto ~/.claude/projects)
     #[arg(long)]
     dir: Option<PathBuf>,
@@ -839,6 +851,17 @@ fn main() -> Result<()> {
         .dir
         .or_else(default_root)
         .context("no pude determinar ~/.claude/projects")?;
+    if let Some(Cmd::Serve { online }) = args.cmd {
+        let ctx = mcp_peek::mcp::Ctx {
+            root,
+            prices: PriceTable::load(!online),
+        };
+        return Ok(mcp_peek::mcp::serve(
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+            &ctx,
+        )?);
+    }
     if args.update_prices {
         let t = PriceTable::refresh().context("no pude descargar los precios")?;
         println!(

@@ -1,6 +1,6 @@
 # mcp-peek
 
-TUI y librería en Rust para ver **cuánto gastan tus sesiones de Claude Code**:
+TUI, librería y servidor MCP en Rust para ver **cuánto gastan tus sesiones de Claude Code**:
 tokens (entrada, salida, caché), herramientas usadas y costo estimado, leyendo
 los logs locales. No manda nada a ningún lado.
 
@@ -83,6 +83,38 @@ Dentro del TUI: `e` exporta CSV, `E` JSON y `M` Markdown a
 | `/` | filtrar por proyecto (`Enter` fija, `Esc` limpia) |
 | `e` `E` `M` | exportar CSV / JSON / Markdown |
 | `q` | salir |
+
+## Servidor MCP
+
+`mcp-peek serve` es un servidor [MCP](https://modelcontextprotocol.io) por stdio,
+**de solo lectura**, para que Claude (u otro cliente MCP) consulte tu gasto:
+"¿cuánto llevo este mes?", "¿qué proyecto consume más?".
+
+```sh
+cargo install mcp-peek
+claude mcp add mcp-peek -- mcp-peek serve        # Claude Code
+```
+
+Para Claude Desktop, en `claude_desktop_config.json`:
+
+```json
+{ "mcpServers": { "mcp-peek": { "command": "mcp-peek", "args": ["serve"] } } }
+```
+
+| Herramienta | Qué hace |
+|---|---|
+| `usage_summary` | totales y desglose por proyecto, modelo y herramienta (`since`, `project`) |
+| `list_sessions` | sesiones con tokens, tools y costo (`limit`, `sort`, `since`, `project`) |
+| `budget_status` | gasto vs un presupuesto en USD (`budget`, `period`) con proyección |
+| `prices` | precios por modelo y de dónde salen |
+| `export` | CSV, JSON o Markdown como texto |
+
+- Lee tus logs locales cada vez que se la consulta; **no modifica nada** ni escribe archivos.
+- Por defecto no usa la red: usa la caché de precios (`mcp-peek --update-prices` la renueva) o `serve --online` para permitir refrescarla.
+- Ojo con la privacidad: le entrega al modelo los nombres de tus proyectos, fechas y costos.
+- Si no definís `budget`, `budget_status` usa la variable de entorno `MCP_PEEK_BUDGET`.
+
+- MCP Registry name: `mcp-name: io.github.polblancoo/mcp-peek`
 
 ## Como librería
 

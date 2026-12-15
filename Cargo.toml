@@ -1,12 +1,12 @@
 [package]
 name = "mcp-peek"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
-description = "TUI y librería para ver cuántos tokens, herramientas y costo estimado gastan tus sesiones de Claude Code"
+description = "TUI, librería y servidor MCP para ver tokens, herramientas y costo estimado de tus sesiones de Claude Code"
 license = "MIT"
 repository = "https://github.com/polblancoo/mcp-peek"
 readme = "README.md"
-keywords = ["claude", "tui", "tokens", "ratatui", "llm"]
+keywords = ["claude", "mcp", "tui", "tokens", "llm"]
 categories = ["command-line-utilities", "development-tools"]
 
 [lib]
